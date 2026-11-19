@@ -1,0 +1,36 @@
+name: build
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  host-tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - run: tests/run_hub_test.sh
+
+  plugin:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y clang lld cmake ninja-build python3 wget xz-utils bsdmainutils
+      - name: PS5 payload SDK (with libc++)
+        run: |
+          git clone --depth 1 https://github.com/ps5-payload-dev/sdk "$RUNNER_TEMP/sdk-src"
+          export PS5_PAYLOAD_SDK="$RUNNER_TEMP/ps5-payload-sdk"
+          mkdir -p "$PS5_PAYLOAD_SDK"
+          make -C "$RUNNER_TEMP/sdk-src" DESTDIR="$PS5_PAYLOAD_SDK" clean all install
+          (cd "$RUNNER_TEMP/sdk-src" && ./libcxx.sh)
+          echo "PS5_PAYLOAD_SDK=$PS5_PAYLOAD_SDK" >> "$GITHUB_ENV"
+      - name: OnionHEN and its plugin SDK
+        run: |
+          git clone --depth 1 https://github.com/aydencharles/onionHEN "$RUNNER_TEMP/onionHEN"
+          git clone --depth 1 https://github.com/OnionBuddies/onionHEN-plugin-sdk "$RUNNER_TEMP/onionHEN-plugin-sdk"
+      - run: ./build.sh "$RUNNER_TEMP/onionHEN" "$RUNNER_TEMP/onionHEN-plugin-sdk"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GLXY00001
+          path: build/bin/GLXY00001.elf

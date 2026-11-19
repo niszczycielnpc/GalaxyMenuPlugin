@@ -1,0 +1,25 @@
+#pragma once
+
+#define PLUGIN_ID "@ONION_PLUGIN_ID@"
+#define PLUGIN_VERSION "@ONION_PLUGIN_VERSION@"
+#define PLUGIN_NAME "@ONION_PLUGIN_NAME@"
+#define PLUGIN_LOG_PATH "/data/OnionHEN/@ONION_PLUGIN_ID@.log"
+#define PLUGIN_SETTINGS_PATH "/data/OnionHEN/plugins/@ONION_PLUGIN_ID@.ini"
+
+/* Shared with the ShellUI renderer module (renderer/renderer.cpp). */
+#define NM_SHARED_DIR "/data/OnionHEN/galaxymenu"
+#define NM_SCREEN_PATH NM_SHARED_DIR "/screen.bin"
+#define NM_INPUT_PATH NM_SHARED_DIR "/input.bin"
+#define NM_RENDERER_LOG_PATH NM_SHARED_DIR "/renderer.log"
+#define NM_FX_SETTINGS_PATH NM_SHARED_DIR "/effects.ini"
+
+/* MP3 files go here (copy them over FTP). */
+#define NM_MUSIC_DIR "/data/OnionHEN/music"
+
+/* Screen effects state (same record the ScreenFX plugin used). */
+#define FX_SHARED_DIR NM_SHARED_DIR
+#define FX_STATE_PATH NM_SHARED_DIR "/fx.bin"
+#define FX_REQUEST_PATH NM_SHARED_DIR "/fx.request"
+
+/* Nitro Cheats files: ps5debug-NG.elf, saved address lists, scan candidates. */
+#define NC_SHARED_DIR "/data/OnionHEN/nitro"
