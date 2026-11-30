@@ -7,8 +7,8 @@ The running game is frozen while it is open and continues when you close it.
 
 It replaces two earlier plugins: **Nitro Cheats** (memory scanner) and **ScreenFX** (screen effects).
 
-> **Status: 0.11, experimental.** A test release. It builds for the PS5 and the menu logic has host
-> tests, but it has had only a few runs on one console (PS5 firmware 9.60, OnionHEN). It loads a small
+> **Status: 0.11,** A test release. It builds for the PS5 and the menu logic has host
+> tests, but it has had only a few runs on one console (PS5 firmware 9.60 and 14.00, OnionHEN). It loads a small
 > module into the system UI, so treat it as a beta and read [Safety](#safety) first.
 
 ## Features
