@@ -34,6 +34,10 @@ extern "C" {
 #include "fx_state.h"
 #include "nm_proto.h"
 
+#ifndef NM_PLUGIN_ID
+#define NM_PLUGIN_ID "GLXY00001"
+#endif
+
 namespace {
 
 /* ShellUI is sandboxed: the plugin's /data/OnionHEN is /user/data/OnionHEN here. */
@@ -87,6 +91,8 @@ MonoObject *(*mono_gchandle_get_target)(uint32_t);
 void *(*mono_class_get_methods)(MonoClass *, void **);
 const char *(*mono_method_get_name)(MonoMethod *);
 void *(*mono_class_get_properties)(MonoClass *, void **);
+MonoClass *(*mono_object_get_class)(MonoObject *);
+const char *(*mono_class_get_name)(MonoClass *);
 const char *(*mono_property_get_name)(void *);
 
 int (*sceUserServiceGetForegroundUser)(int *);
@@ -108,6 +114,10 @@ void (*g_prev_update)(MonoObject *);
 volatile bool g_armed;
 
 bool g_quiet; /* mutes setup retries in the log */
+bool g_home_front;       /* the home screen (not a game) is in front */
+bool g_toolbox_req;      /* open the plugin's Toolbox page on the next tick */
+bool g_retiring, g_retired; /* a newer renderer build took over */
+MonoImage *g_legacy;     /* Sce.Vsh.ShellUI.Legacy.dll (Settings / Toolbox pages) */
 
 void logf(const char *format, ...) {
   char line[256];
@@ -287,7 +297,7 @@ void make_layout(float W, float H, const nm_screen_v1 &s) {
   l.font[kLabelFooter] = 17;
   for (int i = 0; i < NM_TABS; ++i) {
     l.labels[kLabelTabs + i] = {x + i * l.tab_w + 14 * k, y + 65 * k, l.tab_w - 20 * k, 44 * k};
-    l.font[kLabelTabs + i] = 20;
+    l.font[kLabelTabs + i] = 19;
   }
   const float col_x[3] = {pad, 590 * k, 906 * k};
   const float col_w[3] = {556 * k, 306 * k, 138 * k};
@@ -693,7 +703,11 @@ void poll_pad() {
 
   /* The combo fires once per hold, after ~0.1 s, so a brush of the buttons does nothing. */
   if (combo && (buttons & combo) == combo) {
-    if (++g_combo_frames == 6) push_key(NC_KEY_COMBO);
+    if (++g_combo_frames == 6) {
+      /* On the home screen the game layer is not drawn: open the Toolbox page instead. */
+      if (g_home_front && g_want.home_mode == NM_HOME_TOOLBOX) g_toolbox_req = true;
+      else if (!(g_home_front && g_want.home_mode == NM_HOME_OFF)) push_key(NC_KEY_COMBO);
+    }
     g_prev_buttons = buttons;
     return;
   }
@@ -725,6 +739,8 @@ void poll_pad() {
 /* ---- which scene is on screen: game layer or home (root container) ---- */
 
 unsigned g_frame;
+void describe_scene(const char *label, MonoObject *scene);
+const char *class_name(MonoObject *obj);
 
 bool game_in_front() {
   MonoObject *boxed = invoke(g_is_game_focus, nullptr, nullptr);
@@ -733,9 +749,16 @@ bool game_in_front() {
 
 /* Returns true while the window and effects are being moved to the other scene. */
 bool follow_scene() {
-  if (g_scene_fixed || !g_handle_home || !g_is_game_focus) return false;
+  if (g_scene_fixed || !g_is_game_focus) return false;
   if (g_frame % 6 == 0) {
-    const int want = game_in_front() ? 0 : 1;
+    const bool home = !game_in_front();
+    if (home != g_home_front) {
+      g_home_front = home;
+      logf("focus: %s in front", home ? "home screen" : "game");
+      static int described;
+      if (home && described++ < 2 && g_handle_home) describe_scene("root container", mono_gchandle_get_target(g_handle_home));
+    }
+    const int want = (home && g_handle_home && g_want.home_mode == NM_HOME_WINDOW) ? 1 : 0;
     if (want != g_scene_want) {
       g_scene_want = want;
       logf("scene: %s in front, drawing on %s", want ? "home screen" : "game", want ? "the root container" : "the game layer");
@@ -759,12 +782,81 @@ bool follow_scene() {
   return true;
 }
 
+/* ---- home screen: open the plugin's page in the Toolbox (Settings) ---- */
+
+const char *class_name(MonoObject *obj) {
+  if (!obj || !mono_object_get_class || !mono_class_get_name) return "?";
+  MonoClass *klass = mono_object_get_class(obj);
+  const char *name = klass ? mono_class_get_name(klass) : nullptr;
+  return name ? name : "?";
+}
+
+void open_toolbox_page() {
+  static int logs;
+  const bool log = logs < 30;
+  if (log) ++logs;
+  if (!g_legacy) {
+    char path[160];
+    snprintf(path, sizeof(path), "/system_ex/common_ex/lib/%s", "Sce.Vsh.ShellUI.Legacy.dll");
+    void *assembly = mono_domain_assembly_open(g_domain, path);
+    g_legacy = assembly ? mono_assembly_get_image(assembly) : nullptr;
+  }
+  MonoClass *manager = g_legacy ? mono_class_from_name(g_legacy, "Sce.Vsh.ShellUI.Settings.CoreUI3", "UIManager") : nullptr;
+  MonoMethod *instance_m = manager ? mono_class_get_method_from_name(manager, "get_Instance", 0) : nullptr;
+  MonoMethod *push = manager ? mono_class_get_method_from_name(manager, "Push", 3) : nullptr;
+  MonoObject *instance = invoke(instance_m, nullptr, nullptr);
+  if (!instance || !push) {
+    if (log) logf("toolbox: UIManager not available (legacy=%p manager=%p instance=%p push=%p)", g_legacy, manager,
+                  instance, push);
+    return;
+  }
+  static const char kPage[] = "Sce.Vsh.ShellUI.Legacy.src.Sce.Vsh.ShellUI.Settings.Plugins.plugin_" NM_PLUGIN_ID ".xml";
+  int animation = 0;
+  void *args[3] = {mono_string_new(g_domain, kPage), nullptr, &animation};
+  MonoObject *exception = nullptr;
+  mono_runtime_invoke(push, instance, args, &exception);
+  if (log) logf("toolbox: push %s -> %s", kPage, exception ? class_name(exception) : "ok");
+}
+
+/* ---- a newer build of the plugin asks this renderer to step aside ---- */
+
+void check_retire() {
+  char path[112], tag[40];
+  snprintf(path, sizeof(path), "%s/%s", g_dir, NM_WANT_FILE);
+  const int fd = open(path, O_RDONLY);
+  if (fd < 0) return;
+  const ssize_t n = read(fd, tag, sizeof(tag) - 1);
+  close(fd);
+  if (n <= 0) return;
+  tag[n] = '\0';
+  if (strcmp(tag, NM_BUILD_TAG) == 0) return;
+  g_retiring = true;
+  logf("retire: plugin build %s wants its own renderer (this is %s)", tag, NM_BUILD_TAG);
+}
+
 /* ---- per-frame work on the UI thread ---- */
 
 int g_plan_logs;
 
 void tick() {
+  if (g_retired) return;
   ++g_frame;
+  if (g_frame % 60 == 30 && !g_retiring) check_retire();
+  if (g_retiring) {
+    /* Take everything down a little per frame, then go quiet for good. */
+    MonoObject *root = root_widget();
+    if (root) {
+      for (int i = 0; i < kPerFrame && g_built > 0; ++i) remove_widget(root, --g_built);
+      if (g_built > 0 || !remove_panels(root, kPerFrame)) return;
+    }
+    g_retired = true;
+    logf("retire: done, this renderer is idle now");
+    return;
+  }
+  if (g_toolbox_req) {
+    g_toolbox_req = false;
+    open_toolbox_page();
+  }
   /* Poll the screen quickly while the menu is up or input is in flight. */
   const unsigned every = (g_want.visible || g_built > 0 || g_fast_poll > 0) ? 2 : 20;
   if (g_fast_poll > 0) --g_fast_poll;
@@ -790,7 +882,8 @@ void tick() {
   if (follow_scene()) return;
 
   const bool effects_busy = g_rebuild || g_plan_done < g_plan_size;
-  const bool want_window = g_want.visible != 0;
+  /* On the home screen the window is only drawn in "Window" mode. */
+  const bool want_window = g_want.visible != 0 && !(g_home_front && g_want.home_mode != NM_HOME_WINDOW);
   if (!want_window && g_built == 0 && !effects_busy) return;
   if (want_window && g_built == kWidgetCount && !g_dirty && !g_relayout && !effects_busy) return;
 
@@ -892,6 +985,8 @@ bool resolve_symbols(pid_t pid) {
   sym(mono, "mono_method_get_name", mono_method_get_name);
   sym(mono, "mono_class_get_properties", mono_class_get_properties);
   sym(mono, "mono_property_get_name", mono_property_get_name);
+  sym(mono, "mono_object_get_class", mono_object_get_class);
+  sym(mono, "mono_class_get_name", mono_class_get_name);
   logf("init: pad module=%d readState=%p", pad, reinterpret_cast<void *>(scePadReadState));
   return true;
 }
@@ -903,48 +998,86 @@ MonoImage *open_image(const char *file) {
   return assembly ? mono_assembly_get_image(assembly) : nullptr;
 }
 
-/* Diagnostics: which container scenes exist, and what LayerManager offers. */
-void probe_scenes(MonoClass *layers, MonoMethod *find) {
-  static const char *const kNames[] = {"Game", "Home", "HomeUI", "HomeScreen", "Shell", "System", "Top",
-                                       "Overlay", "Dialog", "Popup", "Common", "Background", "Foreground",
-                                       "Main", "Root", "Base", "Menu", "Control", "Notification",
-                                       "Status", "Hud", "Global", "Cross", "Launcher", "Sce"};
-  for (const char *name : kNames) {
-    void *args[1] = {mono_string_new(g_domain, name)};
-    MonoObject *scene = invoke(find, nullptr, args);
-    if (scene) logf("scenes: \"%s\" exists", name);
-  }
-  if (!layers) return;
+/* Diagnostics for the home screen work: which scenes exist, what they are, and
+ * what LayerManager / Scene / Widget offer. Written once per renderer start. */
+void dump_members(MonoClass *klass, const char *label) {
+  if (!klass) return;
+  char line[220];
   if (mono_class_get_methods && mono_method_get_name) {
     void *iter = nullptr;
-    char line[200];
-    int n = 0;
     line[0] = '\0';
-    while (MonoMethod *method = static_cast<MonoMethod *>(mono_class_get_methods(layers, &iter))) {
+    for (int n = 0; n < 300; ++n) {
+      MonoMethod *method = static_cast<MonoMethod *>(mono_class_get_methods(klass, &iter));
+      if (!method) break;
       const char *name = mono_method_get_name(method);
-      if (!name) continue;
-      if (strlen(line) + strlen(name) + 2 > sizeof(line) - 1) { logf("LayerManager methods: %s", line); line[0] = '\0'; }
+      if (!name || strncmp(name, "set_", 4) == 0) continue;
+      if (strlen(line) + strlen(name) + 2 > sizeof(line) - 1) { logf("%s methods: %s", label, line); line[0] = '\0'; }
       strncat(line, name, sizeof(line) - strlen(line) - 1);
       strncat(line, " ", sizeof(line) - strlen(line) - 1);
-      if (++n > 200) break;
     }
-    if (line[0]) logf("LayerManager methods: %s", line);
+    if (line[0]) logf("%s methods: %s", label, line);
   }
   if (mono_class_get_properties && mono_property_get_name) {
     void *iter = nullptr;
-    char line[200];
     line[0] = '\0';
-    int n = 0;
-    while (void *prop = mono_class_get_properties(layers, &iter)) {
+    for (int n = 0; n < 150; ++n) {
+      void *prop = mono_class_get_properties(klass, &iter);
+      if (!prop) break;
       const char *name = mono_property_get_name(prop);
       if (!name) continue;
-      if (strlen(line) + strlen(name) + 2 > sizeof(line) - 1) { logf("LayerManager properties: %s", line); line[0] = '\0'; }
+      if (strlen(line) + strlen(name) + 2 > sizeof(line) - 1) { logf("%s properties: %s", label, line); line[0] = '\0'; }
       strncat(line, name, sizeof(line) - strlen(line) - 1);
       strncat(line, " ", sizeof(line) - strlen(line) - 1);
-      if (++n > 100) break;
     }
-    if (line[0]) logf("LayerManager properties: %s", line);
+    if (line[0]) logf("%s properties: %s", label, line);
   }
+}
+
+void describe_scene(const char *label, MonoObject *scene) {
+  if (!scene) { logf("scenes: %s = none", label); return; }
+  MonoObject *root = invoke(getter(g_scene_class, "RootWidget"), scene, nullptr);
+  const float w = root ? get_float(root, "Width") : 0, h = root ? get_float(root, "Height") : 0;
+  logf("scenes: %s = %s, root widget %s %.0fx%.0f", label, class_name(scene), root ? class_name(root) : "none", w, h);
+}
+
+void probe_scenes(MonoClass *layers, MonoMethod *find) {
+  static const char *const kNames[] = {
+      "Game", "Home", "HomeUI", "HomeScreen", "Shell", "ShellUI", "System", "SystemUI", "SystemOverlay",
+      "Top", "TopMenu", "Overlay", "Dialog", "SystemDialog", "Popup", "Common", "Background", "Foreground",
+      "Front", "Back", "Main", "Root", "Base", "Menu", "QuickMenu", "ControlCenter", "Control", "Notification",
+      "Toast", "Status", "StatusBar", "Hud", "Global", "Cross", "Launcher", "Sce", "App", "Application",
+      "Settings", "Legacy", "Modal", "Splash", "Boot", "Tutorial", "Store", "Video", "Browser", "Debug",
+      "Game/Overlay", "System/Overlay", "Root/Game", "Root/System"};
+  int found = 0;
+  for (const char *name : kNames) {
+    void *args[1] = {mono_string_new(g_domain, name)};
+    MonoObject *scene = invoke(find, nullptr, args);
+    if (!scene) continue;
+    ++found;
+    char label[64];
+    snprintf(label, sizeof(label), "\"%s\"", name);
+    describe_scene(label, scene);
+  }
+  logf("scenes: %d of %d candidate names exist", found, (int)(sizeof(kNames) / sizeof(kNames[0])));
+  if (!layers) return;
+  /* Zero-argument static LayerManager calls that hand back a scene or layer. */
+  static const char *const kCalls[] = {"FindRootContainerScene", "GetFocusLayer", "GetTopLayer", "GetFrontLayer",
+                                       "GetCurrentLayer", "GetFocusScene", "GetTopScene", "GetActiveScene"};
+  for (const char *call : kCalls) {
+    MonoMethod *method = mono_class_get_method_from_name(layers, call, 0);
+    if (!method) continue;
+    MonoObject *result = invoke(method, nullptr, nullptr);
+    logf("LayerManager.%s() -> %s %p", call, result ? class_name(result) : "null", result);
+    if (result && mono_object_get_class) {
+      char label[64];
+      snprintf(label, sizeof(label), "%s result (%s)", call, class_name(result));
+      static int dumped;
+      if (dumped++ < 3) dump_members(mono_object_get_class(result), label);
+    }
+  }
+  dump_members(layers, "LayerManager");
+  dump_members(g_scene_class, "Scene");
+  dump_members(g_widget_class, "Widget");
 }
 
 bool resolve_ui(bool quiet) {

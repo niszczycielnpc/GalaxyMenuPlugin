@@ -22,6 +22,7 @@ typedef struct nm_settings {
     int volume;      /* music volume, 0..100 */
     int repeat;      /* NM_REPEAT_* */
     int last_tab;    /* tab shown when the menu opens */
+    int home_mode;   /* NM_HOME_* (nm_proto.h) */
 } nm_settings;
 
 void nm_settings_defaults(nm_settings *s);

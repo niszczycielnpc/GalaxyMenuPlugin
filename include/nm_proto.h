@@ -30,7 +30,8 @@ typedef struct nm_screen_v1 {
     uint8_t scale_pct;     /* window size, 70..130 */
     uint8_t opacity_pct;   /* window background opacity, 50..100 */
     uint8_t theme[4];      /* accent colour r, g, b, unused */
-    uint8_t reserved[4];
+    uint8_t home_mode;     /* NM_HOME_*: what the combo does on the home screen */
+    uint8_t reserved[3];
     char tabs[NM_TABS][NM_TAB_NAME];
     char title[64];
     char subtitle[112];
@@ -39,5 +40,18 @@ typedef struct nm_screen_v1 {
     nc_row rows[NC_ROWS];
 } nm_screen_v1;
 
-/* onion_ready marker holding the pid of the ShellUI instance that has a renderer. */
-#define NM_READY_NAME "galaxymenu_renderer_v1"
+enum { NM_HOME_TOOLBOX = 0, /* open the plugin's Toolbox page (works on the home screen) */
+       NM_HOME_WINDOW = 1,  /* draw the window on the root container (experimental) */
+       NM_HOME_OFF = 2,     /* the combo does nothing on the home screen */
+       NM_HOME_COUNT };
+
+/* Set by CMake for each build: the plugin and its renderer always carry the same tag. */
+#ifndef NM_BUILD_TAG
+#define NM_BUILD_TAG "dev"
+#endif
+
+/* onion_ready marker holding the pid of the ShellUI instance that has a renderer.
+ * The build tag is part of the name, so a new plugin build loads its own renderer
+ * without a console restart; the old renderer retires when renderer.want changes. */
+#define NM_READY_NAME "galaxymenu_r_" NM_BUILD_TAG
+#define NM_WANT_FILE "renderer.want"

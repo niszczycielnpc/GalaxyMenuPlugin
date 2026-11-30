@@ -1,3 +1,4 @@
+#include <time.h>
 #include "nm_hub.h"
 
 #include <stdarg.h>
@@ -14,7 +15,7 @@
 #define MUSIC_ROWS 9
 #define MUSIC_FIRST_ROW 3
 
-static const char *const k_tab_names[NM_TAB_COUNT] = {"Main", "Nitro", "ScreenFX", "Music",
+static const char *const k_tab_names[NM_TAB_COUNT] = {"Main", "Nitro Cheats", "ScreenFX", "Music",
                                                       "System", "Settings", "Credits"};
 const char *nm_tab_name(int tab) { return tab >= 0 && tab < NM_TAB_COUNT ? k_tab_names[tab] : "?"; }
 
@@ -277,11 +278,13 @@ static void key_music(nm_hub *h, int key) {
 
 /* ---- Settings tab ---- */
 
-enum { SET_THEME, SET_SCALE, SET_OPACITY, SET_COMBO, SET_FREEZE, SET_FREEZE_MS, SET_SKIP_SLOW,
+enum { SET_THEME, SET_SCALE, SET_OPACITY, SET_COMBO, SET_HOME, SET_FREEZE, SET_FREEZE_MS, SET_SKIP_SLOW,
        SET_RESCAN, SET_RESET, SET_COUNT };
 static const int k_freeze_ms[] = {30, 50, 100, 250, 500};
 static const char *const k_combo_names[NC_COMBO_COUNT] = {
     "Off", "L1 + R1 + Touchpad", "L2 + R2 + Options", "L3 + R3 + Touchpad", "L3 + R3"};
+
+static const char *const k_home_names[NM_HOME_COUNT] = {"Toolbox page", "Window (experimental)", "Off"};
 
 static void key_settings(nm_hub *h, int key) {
     int *cursor = &h->cursor[NM_TAB_SETTINGS];
@@ -304,6 +307,7 @@ static void key_settings(nm_hub *h, int key) {
         if (s->nc.combo == NC_COMBO_OFF) s->nc.combo = step > 0 ? NC_COMBO_L1_R1_TOUCHPAD : NC_COMBO_L3_R3;
         break;
     }
+    case SET_HOME: s->home_mode = wrap(s->home_mode + step, NM_HOME_COUNT); break;
     case SET_FREEZE:
         s->nc.pause = !s->nc.pause;
         if (s->nc.pause) freeze_game(h); else unfreeze_game(h);
@@ -583,7 +587,15 @@ static void render_system(nm_hub *h, nm_screen_v1 *screen) {
     else snprintf(text, sizeof(text), "unknown");
     row(screen, 6, NC_STYLE_NORMAL, "Storage (/data)", text, "");
     row(screen, 7, NC_STYLE_NORMAL, "ps5debug-NG", nc_is_open(&h->nitro->client) ? "running" : "not running", "");
-    row(screen, 8, NC_STYLE_DIM, "Values refresh every two seconds", "", "");
+    {
+        struct timespec ts;
+        long up = clock_gettime(CLOCK_MONOTONIC, &ts) == 0 ? (long)ts.tv_sec : -1;
+        if (up >= 0) snprintf(text, sizeof(text), "%ldh %02ldm", up / 3600, up / 60 % 60);
+        else snprintf(text, sizeof(text), "unknown");
+        row(screen, 8, NC_STYLE_NORMAL, "Uptime", text, "");
+    }
+    row(screen, 9, NC_STYLE_NORMAL, "Menu build", PLUGIN_VERSION " (" NM_BUILD_TAG ")", "");
+    row(screen, 11, NC_STYLE_DIM, "Values refresh every two seconds", "", "");
     screen->selected = 0xFF;
     snprintf(screen->footer, sizeof(screen->footer), "L2/R2: tab    Circle: close");
 }
@@ -598,13 +610,14 @@ static void render_settings(nm_hub *h, nm_screen_v1 *screen) {
     snprintf(text, sizeof(text), "%d%%", s->opacity);
     row(screen, SET_OPACITY, NC_STYLE_NORMAL, "Window opacity", text, "");
     row(screen, SET_COMBO, NC_STYLE_NORMAL, "Button combo", k_combo_names[s->nc.combo], "");
+    row(screen, SET_HOME, NC_STYLE_NORMAL, "Combo on the home screen opens", k_home_names[s->home_mode], "");
     row(screen, SET_FREEZE, NC_STYLE_NORMAL, "Freeze the game while this menu is open", on_off(s->nc.pause), "");
     snprintf(text, sizeof(text), "%d ms", s->nc.freeze_ms);
     row(screen, SET_FREEZE_MS, NC_STYLE_NORMAL, "Nitro Cheats: freeze speed", text, "");
     row(screen, SET_SKIP_SLOW, NC_STYLE_NORMAL, "Nitro Cheats: skip slow graphics memory", on_off(s->nc.skip_slow), "");
     row(screen, SET_RESCAN, NC_STYLE_NORMAL, "Look for new MP3 files", "", "");
     row(screen, SET_RESET, NC_STYLE_NORMAL, "Reset all settings", "", "");
-    row(screen, 10, NC_STYLE_DIM, "Changes are saved straight away.", "", "");
+    row(screen, 11, NC_STYLE_DIM, "Changes are saved straight away.", "", "");
     screen->selected = (uint8_t)h->cursor[NM_TAB_SETTINGS];
     snprintf(screen->footer, sizeof(screen->footer), "Left/Right: change    Up/Down: move    L2/R2: tab    Circle: close");
 }
@@ -630,6 +643,7 @@ void nm_hub_render(nm_hub *h, nm_screen_v1 *screen) {
     memset(screen, 0, sizeof(*screen));
     screen->sequence = sequence;
     screen->combo = (uint8_t)h->settings->nc.combo;
+    screen->home_mode = (uint8_t)h->settings->home_mode;
     screen->visible = (uint8_t)(h->visible && h->settings->nc.renderer);
     screen->selected = 0xFF;
     if (!screen->visible) return;

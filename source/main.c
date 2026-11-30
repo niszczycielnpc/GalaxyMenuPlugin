@@ -321,6 +321,12 @@ int main(void) {
     (void)mkdir(NM_SHARED_DIR, 0777);
     (void)chmod(NM_SHARED_DIR, 0777); /* the renderer writes input.bin and its log here */
     (void)mkdir(NM_MUSIC_DIR, 0777);
+    {
+        /* Tells an older renderer still hooked in ShellUI to step aside for ours. */
+        FILE *want = fopen(NM_SHARED_DIR "/" NM_WANT_FILE, "w");
+        if (want) { fputs(NM_BUILD_TAG, want); fclose(want); }
+        (void)chmod(NM_SHARED_DIR "/" NM_WANT_FILE, 0666);
+    }
     if (fx_state_prepare() != 0 || fx_state_publish(&app.fx) != 0) {
         nc_platform_log("[%s] cannot write %s\n", PLUGIN_ID, FX_STATE_PATH);
     }

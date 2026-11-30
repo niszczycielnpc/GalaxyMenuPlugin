@@ -7,7 +7,7 @@ The running game is frozen while it is open and continues when you close it.
 
 It replaces two earlier plugins: **Nitro Cheats** (memory scanner) and **ScreenFX** (screen effects).
 
-> **Status: 0.10, experimental.** The first test release. It builds for the PS5 and the menu logic has host
+> **Status: 0.11, experimental.** A test release. It builds for the PS5 and the menu logic has host
 > tests, but it has had only a few runs on one console (PS5 firmware 9.60, OnionHEN). It loads a small
 > module into the system UI, so treat it as a beta and read [Safety](#safety) first.
 
@@ -15,7 +15,7 @@ It replaces two earlier plugins: **Nitro Cheats** (memory scanner) and **ScreenF
 
 - **Main** – freeze toggle, hide MAC address, close the running game, rest mode, restart,
   restart into Safe Mode *(experimental)*, shut down *(experimental)*
-- **Nitro** – the full Nitro Cheats scanner (first scan, next scan, freeze values, saved lists)
+- **Nitro Cheats** – the full Nitro Cheats scanner (first scan, next scan, freeze values, saved lists)
 - **ScreenFX** – scanlines, vignette, colour tint, black bars, dimming and presets, live
 - **Music** – MP3 player with its own folder, track list, pause/stop, previous/next, volume, repeat and shuffle
 - **System** – firmware, running game, temperatures, IP, MAC, free space, ps5debug state
@@ -40,8 +40,8 @@ It is an OnionHEN plugin. It does **not** work with etaHEN: the two plugin forma
 4. Rename it to `/data/OnionHEN/plugins/GLXY00001.elf`
 5. OnionHEN picks it up and starts it. Open **Toolbox → Plugins → Holendersky's galaxy menu**.
 6. Put your `.mp3` files in **`/data/OnionHEN/music/`**.
-7. **Restart the console** the first time and after every update: the drawing module stays loaded in the
-   system UI until then.
+7. **Restart the console once** when you come from 0.10 or older. Later builds replace their drawing
+   module in the system UI by themselves.
 
 ## Usage
 
@@ -75,8 +75,9 @@ not hide it in the console's own Settings screen.
 
 ## Good to know
 
-- The window is drawn on the system UI layer of the game, or on the root layer on the home screen.
-  Whether it shows on the **home screen** is still being tested.
+- In a game the window is drawn on the game's system UI layer. On the **home screen** that layer is not
+  shown, so by default the combo opens the menu's page in the Toolbox instead
+  (*Settings → Combo on the home screen opens*: Toolbox page / Window (experimental) / Off).
 - The menu only reads the pad; the game is frozen while the menu is open, so it does not react to your
   presses. If *Freeze the game* is off, the game still gets the button presses.
 - Screen effects are **overlays** drawn over the picture: no blur, sharpening or real rescaling.
@@ -104,8 +105,8 @@ You use this at your own risk.
 | --- | --- |
 | No page in the Toolbox | Check the file name is exactly `GLXY00001.elf` and that OnionHEN supports ELF plugins |
 | Combo does nothing | Check *Menu on screen* in the Toolbox page is on, and *Button combo* is not *Off* |
-| Old look or new features missing after an update | Restart the console |
-| Nothing on the home screen | Known issue under test; send `renderer.log` (see below) |
+| Old look or new features missing after an update | Restart the console (needed once when coming from 0.10) |
+| Nothing on the home screen | Check *Combo on the home screen opens*; send `renderer.log` (see below) |
 | MAC / firmware show *unknown* | Send `GLXY00001.log` with your firmware version |
 | *Menu on screen* switched itself off | The system UI restarted right after loading; see the logs and open an issue |
 

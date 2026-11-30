@@ -1,4 +1,5 @@
 #include "nm_settings.h"
+#include "nm_proto.h"
 
 #include <stddef.h>
 #include <stdio.h>
@@ -20,6 +21,7 @@ void nm_settings_defaults(nm_settings *s) {
     s->volume = 60;
     s->repeat = NM_REPEAT_ALL;
     s->last_tab = 0;
+    s->home_mode = NM_HOME_TOOLBOX;
 }
 
 void nm_settings_clamp(nm_settings *s) {
@@ -34,13 +36,14 @@ void nm_settings_clamp(nm_settings *s) {
     if (s->volume > 100) s->volume = 100;
     if (s->repeat < 0 || s->repeat >= NM_REPEAT_COUNT) s->repeat = NM_REPEAT_ALL;
     if (s->last_tab < 0) s->last_tab = 0;
+    if (s->home_mode < 0 || s->home_mode >= NM_HOME_COUNT) s->home_mode = NM_HOME_TOOLBOX;
 }
 
 static const struct { const char *key; size_t offset; } k_fields[] = {
 #define NC(name) {#name, offsetof(nm_settings, nc) + offsetof(nc_settings, name)}
 #define NM(name) {#name, offsetof(nm_settings, name)}
     NC(renderer), NC(combo), NC(pause), NC(freeze_ms), NC(skip_slow),
-    NM(theme), NM(scale), NM(opacity), NM(hide_mac), NM(volume), NM(repeat), NM(last_tab),
+    NM(theme), NM(scale), NM(opacity), NM(hide_mac), NM(volume), NM(repeat), NM(last_tab), NM(home_mode),
 #undef NC
 #undef NM
 };

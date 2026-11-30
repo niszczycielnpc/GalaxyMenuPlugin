@@ -5,7 +5,7 @@ cmake_minimum_required(VERSION 3.20)
 project(galaxymenu C CXX ASM)
 
 set(ONION_PLUGIN_ID GLXY00001)
-set(ONION_PLUGIN_VERSION 0.10)
+set(ONION_PLUGIN_VERSION 0.11)
 set(ONION_PLUGIN_NAME "Holendersky's galaxy menu")
 
 get_filename_component(GALAXYMENU_DIR "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
@@ -23,7 +23,10 @@ set(CMAKE_C_FLAGS_RELEASE "-Os -DNDEBUG")
 set(CMAKE_CXX_FLAGS_RELEASE "-Os -DNDEBUG")
 
 # ---- renderer: loaded into SceShellUI ---------------------------------------
+# One tag per build, shared by the plugin and its renderer (see NM_READY_NAME).
+string(TIMESTAMP NM_BUILD_TAG "%y%m%d%H%M%S" UTC)
 add_executable(galaxymenu_renderer "${GALAXYMENU_DIR}/renderer/renderer.cpp")
+target_compile_definitions(galaxymenu_renderer PRIVATE NM_BUILD_TAG="${NM_BUILD_TAG}" NM_PLUGIN_ID="${ONION_PLUGIN_ID}")
 set_target_properties(galaxymenu_renderer PROPERTIES OUTPUT_NAME "galaxymenu_renderer.elf")
 target_link_options(galaxymenu_renderer PRIVATE "-Wl,--gc-sections" "-Wl,--icf=safe")
 add_dependencies(galaxymenu_renderer onion_proc onion_platform onion_ready)
@@ -70,6 +73,7 @@ target_link_options(galaxymenu PRIVATE "-Wl,--gc-sections")
 set_source_files_properties("${GALAXYMENU_DIR}/source/nm_inject.c" PROPERTIES
 	OBJECT_DEPENDS "${ONIONHEN_OUT_BIN}/galaxymenu_renderer.elf")
 target_compile_definitions(galaxymenu PRIVATE
+	NM_BUILD_TAG="${NM_BUILD_TAG}"
 	NM_RENDERER_ELF="${ONIONHEN_OUT_BIN}/galaxymenu_renderer.elf")
 
 add_dependencies(galaxymenu galaxymenu_renderer NineS onion_elfldr onion_proc onion_platform onion_ready)
