@@ -27,7 +27,7 @@ jobs:
           echo "PS5_PAYLOAD_SDK=$PS5_PAYLOAD_SDK" >> "$GITHUB_ENV"
       - name: OnionHEN and its plugin SDK
         run: |
-          git clone --depth 1 https://github.com/aydencharles/onionHEN "$RUNNER_TEMP/onionHEN"
+          git clone --depth 1 --branch v1.0.0-beta2 https://github.com/aydencharles/onionHEN "$RUNNER_TEMP/onionHEN"
           git clone --depth 1 https://github.com/OnionBuddies/onionHEN-plugin-sdk "$RUNNER_TEMP/onionHEN-plugin-sdk"
       - run: ./build.sh "$RUNNER_TEMP/onionHEN" "$RUNNER_TEMP/onionHEN-plugin-sdk"
       - uses: actions/upload-artifact@v4
