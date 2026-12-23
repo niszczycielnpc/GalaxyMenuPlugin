@@ -11,7 +11,7 @@ it. It is a single ELF file, loaded as a plugin by [OnionHEN](https://github.com
 It replaces two earlier plugins: **Nitro Cheats** (memory scanner) and **ScreenFX** (screen effects).
 
 > **Status: 0.32, beta.** The menu in games and on the home screen, the ELF loader and the music player have been
-> used on one console with firmware 12.00. Older builds also ran on 9.60 and 14.00. It loads a small module into the
+> used on one console with firmware 12.00. Older builds also ran on 9.60 and 12.00. It loads a small module into the
 > system UI, so please read [Safety](#safety) first. [Reports from other firmwares](#help-and-feedback) are very welcome.
 
 | | |
