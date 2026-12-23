@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "nm_audio.h"
 #include "plugin_config.h"
 
 #define STATUS_MS 4000
@@ -14,10 +15,20 @@
 #define CHECK_MS 2000
 #define MUSIC_ROWS 9
 #define MUSIC_FIRST_ROW 3
+#define ELF_ROWS 9
+#define ELF_SCAN_MS 2000 /* notices a USB drive or an upload by itself */
 
-static const char *const k_tab_names[NM_TAB_COUNT] = {"Main", "Nitro Cheats", "ScreenFX", "Music",
+static const char *const k_tab_names[NM_TAB_COUNT] = {"Main", "Nitro Cheats", "ScreenFX", "Music", "ELF Loader",
                                                       "System", "Settings", "Credits"};
 const char *nm_tab_name(int tab) { return tab >= 0 && tab < NM_TAB_COUNT ? k_tab_names[tab] : "?"; }
+
+/* Reads the system values and adds a temperature sample to the graph. */
+static void refresh_sys(nm_hub *h, uint64_t now) {
+    nm_sys_read(&h->sys);
+    h->next_sys = now + SYS_REFRESH_MS;
+    memmove(h->history, h->history + 1, NM_HISTORY - 1);
+    h->history[NM_HISTORY - 1] = (uint8_t)(h->sys.cpu_temp > 0 && h->sys.cpu_temp < 128 ? h->sys.cpu_temp : 0);
+}
 
 static void set_status(nm_hub *h, int style, const char *format, ...) {
     va_list args;
@@ -55,10 +66,7 @@ static void enter_tab(nm_hub *h, int tab) {
     h->status[0] = '\0';
     if (h->tab == NM_TAB_NITRO) nc_app_embed_open(h->nitro);
     else if (h->tab == NM_TAB_MUSIC) (void)nm_music_rescan(h->music);
-    else if (h->tab == NM_TAB_SYSTEM || h->tab == NM_TAB_MAIN) {
-        nm_sys_read(&h->sys);
-        h->next_sys = nc_platform_now_ms() + SYS_REFRESH_MS;
-    }
+    else if (h->tab == NM_TAB_ELF) { (void)nm_elf_scan(&h->elf); h->next_elf_scan = nc_platform_now_ms() + ELF_SCAN_MS; }
     if (h->settings->last_tab != h->tab) { h->settings->last_tab = h->tab; h->settings_dirty = 1; }
     h->dirty = 1;
 }
@@ -67,8 +75,7 @@ static void open_menu(nm_hub *h) {
     h->visible = 1;
     h->next_check = nc_platform_now_ms() + CHECK_MS;
     freeze_game(h);
-    nm_sys_read(&h->sys);
-    h->next_sys = nc_platform_now_ms() + SYS_REFRESH_MS;
+    refresh_sys(h, nc_platform_now_ms());
     const int tab = h->settings->last_tab;
     h->tab = -1; /* force enter_tab to run its entry work */
     enter_tab(h, tab >= 0 && tab < NM_TAB_COUNT ? tab : NM_TAB_MAIN);
@@ -276,15 +283,73 @@ static void key_music(nm_hub *h, int key) {
     }
 }
 
+/* ---- ELF Loader tab ---- */
+
+static void elf_follow_cursor(nm_hub *h) {
+    int *cursor = &h->cursor[NM_TAB_ELF];
+    *cursor = wrap(*cursor, h->elf.count);
+    if (*cursor < h->elf_top) h->elf_top = *cursor;
+    if (*cursor >= h->elf_top + ELF_ROWS) h->elf_top = *cursor - ELF_ROWS + 1;
+    if (h->elf_top > 0 && h->elf_top + ELF_ROWS > h->elf.count) h->elf_top = h->elf.count > ELF_ROWS ? h->elf.count - ELF_ROWS : 0;
+}
+
+/* Reads the folders again and keeps the cursor on the file it was on. */
+static int elf_rescan(nm_hub *h) {
+    int *cursor = &h->cursor[NM_TAB_ELF];
+    char path[sizeof(h->elf.files[0].path)] = "";
+    if (*cursor < h->elf.count) snprintf(path, sizeof(path), "%s", h->elf.files[*cursor].path);
+    h->next_elf_scan = nc_platform_now_ms() + ELF_SCAN_MS;
+    if (!nm_elf_scan(&h->elf)) return 0;
+    int found = 0;
+    for (int i = 0; i < h->elf.count && !found; ++i) {
+        if (strcmp(h->elf.files[i].path, path) == 0) { *cursor = i; found = 1; }
+    }
+    if (!found) h->confirm = 0; /* never let a second Cross hit another file */
+    return 1;
+}
+
+static void key_elf(nm_hub *h, int key) {
+    int *cursor = &h->cursor[NM_TAB_ELF];
+    if (key == NC_KEY_UP || key == NC_KEY_DOWN) {
+        *cursor += key == NC_KEY_UP ? -1 : 1;
+        elf_follow_cursor(h);
+        h->confirm = 0;
+        return;
+    }
+    if (key == NC_KEY_CIRCLE) { if (h->confirm) h->confirm = 0; else close_menu(h); return; }
+    if (key == NC_KEY_TRIANGLE) {
+        (void)elf_rescan(h);
+        set_status(h, NC_STYLE_ACCENT, "%d ELF file(s) found", h->elf.count);
+        return;
+    }
+    if (key != NC_KEY_CROSS || *cursor >= h->elf.count) return;
+
+    nm_elf_file *f = &h->elf.files[*cursor];
+    if (f->state == NM_ELF_RUNNING) {
+        if (!h->confirm || nc_platform_now_ms() > h->confirm_until) {
+            h->confirm = 1;
+            h->confirm_until = nc_platform_now_ms() + CONFIRM_MS;
+            set_status(h, NC_STYLE_WARN, "Running. Press Cross again to stop it, Circle to cancel");
+            return;
+        }
+        h->confirm = 0;
+        if (nm_elf_stop(&h->elf, *cursor) == 0) set_status(h, NC_STYLE_ACCENT, "Stopped %s", f->name);
+        else set_status(h, NC_STYLE_WARN, "Cannot stop %s", f->name);
+        return;
+    }
+    if (nm_elf_start(&h->elf, *cursor) == 0) set_status(h, NC_STYLE_ACCENT, "Starting %s...", f->name);
+    else set_status(h, NC_STYLE_WARN, "Wait until the other file has started");
+}
+
 /* ---- Settings tab ---- */
 
 enum { SET_THEME, SET_SCALE, SET_OPACITY, SET_COMBO, SET_HOME, SET_FREEZE, SET_FREEZE_MS, SET_SKIP_SLOW,
-       SET_RESCAN, SET_RESET, SET_COUNT };
+       SET_RESCAN, SET_FIND_LAYER, SET_RESET, SET_COUNT };
 static const int k_freeze_ms[] = {30, 50, 100, 250, 500};
 static const char *const k_combo_names[NC_COMBO_COUNT] = {
     "Off", "L1 + R1 + Touchpad", "L2 + R2 + Options", "L3 + R3 + Touchpad", "L3 + R3"};
 
-static const char *const k_home_names[NM_HOME_COUNT] = {"Toolbox page", "Window (experimental)", "Off"};
+static const char *const k_home_names[NM_HOME_COUNT] = {"Toolbox page", "This menu", "Off"};
 
 static void key_settings(nm_hub *h, int key) {
     int *cursor = &h->cursor[NM_TAB_SETTINGS];
@@ -322,6 +387,11 @@ static void key_settings(nm_hub *h, int key) {
     case SET_RESCAN:
         if (key != NC_KEY_CROSS) return;
         set_status(h, NC_STYLE_ACCENT, "%d MP3 file(s) in %s", nm_music_rescan(h->music), NM_MUSIC_DIR);
+        return;
+    case SET_FIND_LAYER:
+        if (key != NC_KEY_CROSS) return;
+        h->home_search = (h->home_search + 1) & 0xFF;
+        set_status(h, NC_STYLE_ACCENT, "Go to the home screen and press the button combo");
         return;
     case SET_RESET:
         if (key != NC_KEY_CROSS) return;
@@ -375,6 +445,7 @@ void nm_hub_key(nm_hub *h, int key) {
         break;
     case NM_TAB_FX: key_fx(h, key); break;
     case NM_TAB_MUSIC: key_music(h, key); break;
+    case NM_TAB_ELF: key_elf(h, key); break;
     case NM_TAB_SYSTEM: if (key == NC_KEY_CIRCLE) close_menu(h); break;
     case NM_TAB_SETTINGS: key_settings(h, key); break;
     case NM_TAB_CREDITS: if (key == NC_KEY_CIRCLE || key == NC_KEY_CROSS) close_menu(h); break;
@@ -395,8 +466,15 @@ void nm_hub_tick(nm_hub *h) {
         h->dirty = 1;
     }
     if (h->confirm && now > h->confirm_until) { h->confirm = 0; h->dirty = 1; }
-    if (nm_music_take_dirty(h->music) && h->visible && h->tab == NM_TAB_MUSIC) h->dirty = 1;
+    if (nm_music_take_dirty(h->music) && h->visible) h->dirty = 1;
+    if (h->audio_port != nm_audio_port) { h->audio_port = nm_audio_port; h->dirty = 1; } /* the renderer must know, menu open or not */
+    {
+        int ok = 0;
+        char text[128];
+        if (nm_elf_poll(&h->elf, &ok, text, sizeof(text))) set_status(h, ok ? NC_STYLE_ACCENT : NC_STYLE_WARN, "%s", text);
+    }
     if (!h->visible) return;
+    if (h->tab == NM_TAB_ELF && now >= h->next_elf_scan && elf_rescan(h)) h->dirty = 1;
 
     if (now >= h->next_check) {
         /* The game may have been closed or replaced while the menu is open. */
@@ -405,9 +483,8 @@ void nm_hub_tick(nm_hub *h) {
         if (h->frozen_pid && pid != h->frozen_pid) unfreeze_game(h);
         if (!h->frozen_pid) freeze_game(h);
     }
-    if ((h->tab == NM_TAB_SYSTEM || h->tab == NM_TAB_MAIN) && now >= h->next_sys) {
-        h->next_sys = now + SYS_REFRESH_MS;
-        nm_sys_read(&h->sys);
+    if (now >= h->next_sys) { /* the side panels show live values on every tab */
+        refresh_sys(h, now);
         h->dirty = 1;
     }
 }
@@ -439,12 +516,14 @@ void nm_hub_init(nm_hub *h, nm_settings *settings, nc_app *nitro, fx_settings *f
     h->tab = NM_TAB_MAIN;
     h->dirty = 1;
     nitro->embedded = 1;
+    nm_elf_init(&h->elf);
     nm_sys_read(&h->sys);
 }
 
 void nm_hub_shutdown(nm_hub *h) {
     if (h->visible) close_menu(h);
     unfreeze_game(h);
+    nm_elf_shutdown(&h->elf);
 }
 
 /* ---- drawing ---- */
@@ -456,6 +535,28 @@ static void row(nm_screen_v1 *screen, int index, int style, const char *c0, cons
     snprintf(r->c0, sizeof(r->c0), "%s", c0 ? c0 : "");
     snprintf(r->c1, sizeof(r->c1), "%s", c1 ? c1 : "");
     snprintf(r->c2, sizeof(r->c2), "%s", c2 ? c2 : "");
+}
+
+/* A row with a bar: `percent` fills it, the text in c1 stays as the number beside it. */
+static void slider(nm_screen_v1 *screen, int index, int percent) {
+    screen->row_kind[index] = NM_ROW_SLIDER;
+    screen->row_value[index] = (uint8_t)(percent < 0 ? 0 : percent > 100 ? 100 : percent);
+}
+
+/* Decides how the remaining rows are drawn: On/Off texts become switches. */
+static void finish_rows(nm_screen_v1 *screen) {
+    for (int i = 0; i < NC_ROWS; ++i) {
+        nc_row *r = &screen->rows[i];
+        if (screen->row_kind[i] != NM_ROW_NONE || (!r->c0[0] && !r->c1[0] && !r->c2[0])) continue;
+        const int on = strcmp(r->c1, "On") == 0 || strcmp(r->c1, "< On >") == 0;
+        if (on || strcmp(r->c1, "Off") == 0 || strcmp(r->c1, "< Off >") == 0) {
+            screen->row_kind[i] = NM_ROW_TOGGLE;
+            screen->row_value[i] = (uint8_t)on;
+            r->c1[0] = '\0';
+        } else {
+            screen->row_kind[i] = r->style == NC_STYLE_DIM && i != screen->selected ? NM_ROW_TEXT : NM_ROW_ITEM;
+        }
+    }
 }
 
 static const char *on_off(int v) { return v ? "On" : "Off"; }
@@ -471,6 +572,7 @@ static void render_main(nm_hub *h, nm_screen_v1 *screen) {
     row(screen, MAIN_FREEZE, NC_STYLE_NORMAL, "Freeze the game while this menu is open", on_off(h->settings->nc.pause), "");
     row(screen, MAIN_MAC, NC_STYLE_NORMAL, "Hide MAC address", on_off(h->settings->hide_mac), "");
     row(screen, MAIN_QUIT, h->sys.game_pid ? NC_STYLE_NORMAL : NC_STYLE_DIM, "Close the running game", "", "");
+    screen->row_kind[MAIN_QUIT] = NM_ROW_ITEM; /* greyed out without a game, but still a button */
     row(screen, MAIN_REST, NC_STYLE_NORMAL, "Rest mode", "", "");
     row(screen, MAIN_RESTART, NC_STYLE_NORMAL, "Restart console", "", "");
     row(screen, MAIN_SAFE, NC_STYLE_NORMAL, "Restart into Safe Mode", "experimental", "");
@@ -502,15 +604,26 @@ static void render_fx(nm_hub *h, nm_screen_v1 *screen) {
         else fx_value_text(r, *fx_field(h->fx, r), text, sizeof(text));
         const int dim = i != FX_ROW_ENABLED && !h->fx->enabled;
         row(screen, i, dim ? NC_STYLE_DIM : NC_STYLE_NORMAL, r->label, text, "");
+        if (i == FX_ROW_SCAN_STR || i == FX_ROW_VIG_STR || i == FX_ROW_TINT_STR || i == FX_ROW_DIM) {
+            slider(screen, i, *fx_field(h->fx, r));
+        } else if (r->values != k_off_on) {
+            screen->row_kind[i] = NM_ROW_ITEM; /* "Off" is one of several choices here, not a switch */
+        }
     }
     screen->selected = (uint8_t)h->cursor[NM_TAB_FX];
     snprintf(screen->footer, sizeof(screen->footer),
              "Left/Right: change    Up/Down: move    L2/R2: tab    Circle: close");
 }
 
+static int music_percent(const nm_music *m) {
+    const uint32_t len = m->len_ms;
+    const uint64_t percent = len ? (uint64_t)m->pos_ms * 100 / len : 0;
+    return percent > 100 ? 100 : (int)percent;
+}
+
 static void render_music(nm_hub *h, nm_screen_v1 *screen) {
     nm_music *m = h->music;
-    char name[96], t1[16], t2[16], time[48], vol[24], bar[64];
+    char name[96], t1[16], t2[16], time[48], vol[24];
     static const char *const repeat_names[] = {"Repeat off", "Repeat all", "Repeat one", "Shuffle"};
     snprintf(screen->title, sizeof(screen->title), "Music");
 
@@ -525,14 +638,9 @@ static void render_music(nm_hub *h, nm_screen_v1 *screen) {
     snprintf(vol, sizeof(vol), "Vol %d%%", m->volume);
     row(screen, 0, state == NM_MUSIC_STOPPED ? NC_STYLE_DIM : NC_STYLE_ACCENT, name, time, vol);
 
-    const int width = 40;
-    int filled = m->len_ms ? (int)((uint64_t)m->pos_ms * width / m->len_ms) : 0;
-    if (filled > width) filled = width;
-    for (int i = 0; i < width; ++i) bar[i] = i < filled ? '#' : '-';
-    bar[width] = '\0';
-    char bar_text[80];
-    snprintf(bar_text, sizeof(bar_text), "[%s]", bar);
-    row(screen, 1, NC_STYLE_DIM, bar_text, "", repeat_names[m->repeat >= 0 && m->repeat < NM_REPEAT_COUNT ? m->repeat : 0]);
+    row(screen, 1, NC_STYLE_DIM, repeat_names[m->repeat >= 0 && m->repeat < NM_REPEAT_COUNT ? m->repeat : 0], "", "");
+    slider(screen, 1, music_percent(m));
+    screen->row_kind[0] = NM_ROW_ITEM;
 
     char folder[96];
     snprintf(folder, sizeof(folder), "%d track(s) in %s", m->count, NM_MUSIC_DIR);
@@ -560,6 +668,42 @@ static void render_music(nm_hub *h, nm_screen_v1 *screen) {
     }
     snprintf(screen->footer, sizeof(screen->footer),
              "Cross: play  Square: pause  Triangle: stop  L1/R1: track  Left/Right: volume  Options: repeat");
+}
+
+static void render_elf(nm_hub *h, nm_screen_v1 *screen) {
+    nm_elf *e = &h->elf;
+    char text[64];
+    snprintf(screen->title, sizeof(screen->title), "ELF Loader");
+    screen->selected = 0xFF;
+    if (e->count == 0) {
+        row(screen, 0, NC_STYLE_NORMAL, "No ELF files found.", "", "");
+        screen->row_kind[0] = NM_ROW_TEXT;
+        row(screen, 2, NC_STYLE_DIM, "Console: copy .elf files over FTP to", "", "");
+        row(screen, 3, NC_STYLE_DIM, "    " NM_ELF_DIR, "", "");
+        row(screen, 5, NC_STYLE_DIM, "USB drive: put them in the main folder, or in", "", "");
+        row(screen, 6, NC_STYLE_DIM, "    elf,  payloads  or  OnionHEN/payloads", "", "");
+        row(screen, 8, NC_STYLE_DIM, "New files show up here by themselves.", "", "");
+        snprintf(screen->footer, sizeof(screen->footer), "Triangle: look again    L2/R2: tab    Circle: close");
+        return;
+    }
+    elf_follow_cursor(h);
+    for (int i = 0; i < ELF_ROWS && h->elf_top + i < e->count; ++i) {
+        const nm_elf_file *f = &e->files[h->elf_top + i];
+        static const char *const states[] = {"", "starting...", "running", "finished", "started"};
+        if (f->state != NM_ELF_IDLE) snprintf(text, sizeof(text), "%s", states[f->state]);
+        else if (f->size >= 1024 * 1024) snprintf(text, sizeof(text), "%ld.%ld MB", f->size >> 20, ((f->size >> 10) & 1023) * 10 >> 10);
+        else snprintf(text, sizeof(text), "%ld KB", (f->size + 1023) >> 10);
+        const int active = f->state == NM_ELF_RUNNING || f->state == NM_ELF_STARTING;
+        row(screen, i, active ? NC_STYLE_ACCENT : NC_STYLE_NORMAL, f->name, text, f->source);
+        screen->row_kind[i] = NM_ROW_ITEM;
+    }
+    screen->selected = (uint8_t)(h->cursor[NM_TAB_ELF] - h->elf_top);
+    if (e->count > ELF_ROWS) snprintf(text, sizeof(text), "%d of %d", h->cursor[NM_TAB_ELF] + 1, e->count);
+    else snprintf(text, sizeof(text), "%d file%s", e->count, e->count == 1 ? "" : "s");
+    row(screen, 10, NC_STYLE_DIM, text, "", "");
+    const int running = e->files[h->cursor[NM_TAB_ELF]].state == NM_ELF_RUNNING;
+    snprintf(screen->footer, sizeof(screen->footer), "Cross: %s    Triangle: look again    L2/R2: tab    Circle: close",
+             running ? "stop" : "start");
 }
 
 static void render_system(nm_hub *h, nm_screen_v1 *screen) {
@@ -607,15 +751,19 @@ static void render_settings(nm_hub *h, nm_screen_v1 *screen) {
     row(screen, SET_THEME, NC_STYLE_NORMAL, "Menu colour", nm_themes[s->theme].name, "");
     snprintf(text, sizeof(text), "%d%%", s->scale);
     row(screen, SET_SCALE, NC_STYLE_NORMAL, "Window size", text, "");
+    slider(screen, SET_SCALE, (s->scale - NM_SCALE_MIN) * 100 / (NM_SCALE_MAX - NM_SCALE_MIN));
     snprintf(text, sizeof(text), "%d%%", s->opacity);
     row(screen, SET_OPACITY, NC_STYLE_NORMAL, "Window opacity", text, "");
+    slider(screen, SET_OPACITY, (s->opacity - NM_OPACITY_MIN) * 100 / (100 - NM_OPACITY_MIN));
     row(screen, SET_COMBO, NC_STYLE_NORMAL, "Button combo", k_combo_names[s->nc.combo], "");
     row(screen, SET_HOME, NC_STYLE_NORMAL, "Combo on the home screen opens", k_home_names[s->home_mode], "");
+    screen->row_kind[SET_HOME] = NM_ROW_ITEM;
     row(screen, SET_FREEZE, NC_STYLE_NORMAL, "Freeze the game while this menu is open", on_off(s->nc.pause), "");
     snprintf(text, sizeof(text), "%d ms", s->nc.freeze_ms);
     row(screen, SET_FREEZE_MS, NC_STYLE_NORMAL, "Nitro Cheats: freeze speed", text, "");
     row(screen, SET_SKIP_SLOW, NC_STYLE_NORMAL, "Nitro Cheats: skip slow graphics memory", on_off(s->nc.skip_slow), "");
     row(screen, SET_RESCAN, NC_STYLE_NORMAL, "Look for new MP3 files", "", "");
+    row(screen, SET_FIND_LAYER, NC_STYLE_NORMAL, "Home screen: set up the display again", "", "");
     row(screen, SET_RESET, NC_STYLE_NORMAL, "Reset all settings", "", "");
     row(screen, 11, NC_STYLE_DIM, "Changes are saved straight away.", "", "");
     screen->selected = (uint8_t)h->cursor[NM_TAB_SETTINGS];
@@ -638,10 +786,76 @@ static void render_credits(nm_hub *h, nm_screen_v1 *screen) {
     snprintf(screen->footer, sizeof(screen->footer), "L2/R2: tab    Circle: close");
 }
 
+/* The side column and the info panel: the same live values on every tab. */
+static void render_panels(nm_hub *h, nm_screen_v1 *screen) {
+    static const char *const tints[FX_TINT_COUNT] = {"no tint", "warm", "night", "green", "amber"};
+    const nm_sysinfo *s = &h->sys;
+    const fx_settings *fx = h->fx;
+    const nm_music *m = h->music;
+    const int temps[2] = {s->cpu_temp, s->soc_temp};
+    for (int i = 0; i < 2; ++i) {
+        /* The ring runs from 30 to 90 degrees. */
+        const int level = temps[i] < 0 ? 0 : (temps[i] - 30 + 3) / 6;
+        screen->gauge[i] = (uint8_t)(level < 0 ? 0 : level > 10 ? 10 : level);
+        if (temps[i] >= 0) snprintf(screen->gauge_text[i], sizeof(screen->gauge_text[i]), "%d\xC2\xB0", temps[i] % 1000);
+        else snprintf(screen->gauge_text[i], sizeof(screen->gauge_text[i]), "--");
+    }
+    memcpy(screen->history, h->history, sizeof(screen->history));
+#define SIDE(i, ...) snprintf(screen->side[i], sizeof(screen->side[i]), __VA_ARGS__)
+#define INFO(s, l, ...) snprintf(screen->info[s][l], sizeof(screen->info[s][l]), __VA_ARGS__)
+    SIDE(0, "CPU");
+    SIDE(1, "SoC");
+    SIDE(2, "Volume  %d%%", m->volume);
+    if (s->data_free_mb >= 0) SIDE(3, "Free  %d.%d GB", s->data_free_mb >> 10, (s->data_free_mb & 1023) * 10 >> 10);
+    if (s->firmware[0]) SIDE(4, "Firmware  %.12s", s->firmware);
+    SIDE(5, "ps5debug  %s", nc_is_open(&h->nitro->client) ? "running" : "off");
+    SIDE(6, "%s", h->frozen_pid ? "Game frozen" : s->game_pid ? "Game running" : "No game");
+    screen->volume = (uint8_t)m->volume;
+
+    snprintf(screen->info_title[0], sizeof(screen->info_title[0]), "SCREENFX");
+    INFO(0, 0, "%s", fx->enabled ? fx_preset_name(fx->preset) : "Effects off");
+    if (fx->enabled) {
+        INFO(0, 1, "%s, %s", fx->scanlines ? "Scanlines" : "No scanlines", fx->vignette ? "vignette" : "no vignette");
+        INFO(0, 2, "%s", tints[fx->tint >= 0 && fx->tint < FX_TINT_COUNT ? fx->tint : 0]);
+        screen->info[0][2][0] = (char)(screen->info[0][2][0] - ('a' - 'A'));
+    } else {
+        INFO(0, 1, "Pick a preset in ScreenFX");
+    }
+
+    snprintf(screen->info_title[1], sizeof(screen->info_title[1]), "MUSIC");
+    if (m->state != NM_MUSIC_STOPPED && m->current >= 0 && m->current < m->count) {
+        char at[16], length[16];
+        format_time(m->pos_ms, at, sizeof(at));
+        format_time(m->len_ms, length, sizeof(length));
+        INFO(1, 0, "%.30s", m->tracks[m->current].name);
+        INFO(1, 1, "%s   %s / %s", m->state == NM_MUSIC_PAUSED ? "Paused" : "Playing", at, length);
+    } else {
+        INFO(1, 0, "Nothing playing");
+        INFO(1, 1, "%d track%s", m->count, m->count == 1 ? "" : "s");
+    }
+    screen->music_pct = (uint8_t)(m->state == NM_MUSIC_STOPPED ? 0 : music_percent(m));
+
+    snprintf(screen->info_title[2], sizeof(screen->info_title[2]), "TEMPERATURE");
+    if (s->cpu_temp >= 0) INFO(2, 0, "CPU %d\xC2\xB0" "C    SoC %d\xC2\xB0" "C", s->cpu_temp, s->soc_temp);
+    else INFO(2, 0, "Not available");
+    INFO(2, 1, "Last 60 seconds");
+#undef SIDE
+#undef INFO
+}
+
+void nm_hub_live(nm_hub *h, nm_live_v1 *live) {
+    memset(live, 0, sizeof(*live));
+    live->magic = NM_LIVE_MAGIC;
+    live->playing = h->music->state == NM_MUSIC_PLAYING;
+    for (int i = 0; i < NM_EQ_BANDS; ++i) live->eq[i] = h->music->eq[i];
+}
+
 void nm_hub_render(nm_hub *h, nm_screen_v1 *screen) {
     const uint32_t sequence = screen->sequence;
     memset(screen, 0, sizeof(*screen));
     screen->sequence = sequence;
+    screen->audio_port = (uint32_t)nm_audio_port;
+    screen->home_search = (uint8_t)h->home_search;
     screen->combo = (uint8_t)h->settings->nc.combo;
     screen->home_mode = (uint8_t)h->settings->home_mode;
     screen->visible = (uint8_t)(h->visible && h->settings->nc.renderer);
@@ -682,6 +896,7 @@ void nm_hub_render(nm_hub *h, nm_screen_v1 *screen) {
     }
     case NM_TAB_FX: render_fx(h, screen); break;
     case NM_TAB_MUSIC: render_music(h, screen); break;
+    case NM_TAB_ELF: render_elf(h, screen); break;
     case NM_TAB_SYSTEM: render_system(h, screen); break;
     case NM_TAB_SETTINGS: render_settings(h, screen); break;
     default: render_credits(h, screen); break;
@@ -692,4 +907,6 @@ void nm_hub_render(nm_hub *h, nm_screen_v1 *screen) {
         snprintf(screen->status, sizeof(screen->status), "%s", h->status);
         screen->status_style = (uint8_t)h->status_style;
     }
+    finish_rows(screen);
+    render_panels(h, screen);
 }

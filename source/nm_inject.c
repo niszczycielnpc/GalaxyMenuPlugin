@@ -18,7 +18,7 @@
 
 /* OnionHEN's remote ELF loader (libNineS): ptrace-attaches, maps the ELF and
  * starts its main on a new thread inside the target. */
-bool Inject_Toolbox(int pid, uint8_t *elf);
+bool inject_toolbox(int pid, uint8_t *elf);
 
 extern uint8_t nm_renderer_elf_start[];
 extern uint8_t nm_renderer_elf_end[];
@@ -107,7 +107,7 @@ nm_inject_result nm_inject_poll(char *detail, size_t detail_size) {
     }
     memcpy(copy, nm_renderer_elf_start, size);
     ++g_attempts;
-    const bool ok = Inject_Toolbox((int)shellui, copy);
+    const bool ok = inject_toolbox((int)shellui, copy);
     free(copy);
 
     if (!ok) {

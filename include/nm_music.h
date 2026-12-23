@@ -7,6 +7,7 @@
 #define NM_MAX_TRACKS 256
 #define NM_TRACK_NAME 72
 #define NM_TRACK_PATH 200
+#define NM_MUSIC_BANDS 14 /* equalizer bars (NM_EQ_BANDS in nm_proto.h) */
 
 typedef struct nm_track {
     char name[NM_TRACK_NAME]; /* file name without ".mp3" */
@@ -33,6 +34,7 @@ typedef struct nm_music {
     volatile int volume;    /* 0..100 */
     volatile int repeat;    /* NM_REPEAT_* (nm_settings.h) */
     volatile int dirty;     /* the display should refresh */
+    volatile uint8_t eq[NM_MUSIC_BANDS]; /* level per frequency band, 0..255 */
     char error[96];         /* last problem, "" when fine */
 } nm_music;
 
@@ -49,5 +51,7 @@ void nm_music_shutdown(nm_music *m);
 int nm_music_take_dirty(nm_music *m);
 
 #ifdef NM_HOST
-extern volatile uint64_t nm_host_audio_frames; /* frames the null audio sink consumed */
+extern volatile uint64_t nm_host_audio_frames; /* frames handed to the output */
+extern int nm_host_null_audio;
+extern volatile int nm_host_stall_ms;
 #endif

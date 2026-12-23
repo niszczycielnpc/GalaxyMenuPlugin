@@ -11,7 +11,20 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <signal.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+
+#include <math.h>
+
+#include "nm_audio.h"
 #include "nm_hub.h"
+#include "nm_player.h"
+#include "nm_skin.h"
+#include "nm_view.h"
 
 static int pauses, resumes, last_pause_pid;
 static int failures;
@@ -53,6 +66,84 @@ static int has_row(const char *text) {
     }
     return 0;
 }
+/* Stands in for OnionHEN's loader: "file:<path>\n" in, "OK <pid>\n" out. */
+static int loader_fd, loader_child, loader_refuses;
+static char loader_line[900];
+static void *loader(void *arg) {
+    (void)arg;
+    for (;;) {
+        const int fd = accept(loader_fd, NULL, NULL);
+        if (fd < 0) return NULL;
+        size_t n = 0;
+        while (n < sizeof(loader_line) - 1 && read(fd, loader_line + n, 1) == 1 && loader_line[n] != '\n') ++n;
+        loader_line[n] = '\0';
+        char answer[64] = "ERR spawn failed\n";
+        if (!loader_refuses) {
+            loader_child = fork();
+            if (loader_child == 0) { signal(SIGINT, SIG_IGN); for (;;) pause(); }
+            snprintf(answer, sizeof(answer), "OK %d\n", loader_child);
+        }
+        (void)!write(fd, answer, strlen(answer));
+        close(fd);
+    }
+}
+static void make_file(const char *root, const char *path, const char *content, size_t size) {
+    char full[512], dir[520];
+    snprintf(full, sizeof(full), "%s%s", root, path);
+    snprintf(dir, sizeof(dir), "%s", full);
+    for (char *p = dir + 1; *p; ++p) if (*p == '/') { *p = '\0'; mkdir(dir, 0777); *p = '/'; }
+    FILE *f = fopen(full, "wb");
+    char block[4096] = {0};
+    memcpy(block, content, strlen(content));
+    fwrite(block, 1, sizeof(block), f);
+    for (size_t n = sizeof(block); n < size; n += sizeof(block)) { memset(block, 0, sizeof(block)); fwrite(block, 1, sizeof(block), f); }
+    fclose(f);
+}
+/* The system UI side of the music, with an output that records instead of playing. */
+static int16_t heard[48000 * 2 * 6];
+static volatile int heard_frames, fake_open = 7, player_opens, player_closes;
+static volatile bool player_stop;
+static nm_player_stats player_stats;
+static int fake_audio_open(void) { ++player_opens; return fake_open; }
+static int fake_audio_output(int handle, const void *data) {
+    (void)handle;
+    if (!data) return 0;
+    if (heard_frames + NM_AUDIO_BLOCK <= 48000 * 6) { memcpy(&heard[heard_frames * 2], data, NM_AUDIO_BLOCK * 4); heard_frames += NM_AUDIO_BLOCK; }
+    usleep(NM_AUDIO_BLOCK * 1000000 / 48000);
+    return 0;
+}
+static int fake_audio_close(int handle) { (void)handle; ++player_closes; return 0; }
+static void *player(void *arg) {
+    (void)arg;
+    const nm_player_calls calls = {fake_audio_open, fake_audio_output, fake_audio_close};
+    while (!player_stop) {
+        if (!nm_audio_port || nm_player_run(nm_audio_port, &calls, &player_stop, &player_stats) != 0) usleep(20 * 1000);
+    }
+    return NULL;
+}
+/* Pitch of what was heard, from its zero crossings; 0 for silence. */
+static double heard_pitch(int from, int to, int *peak) {
+    int crossings = 0;
+    *peak = 0;
+    for (int i = from + 1; i < to; ++i) {
+        if ((heard[i * 2] >= 0) != (heard[i * 2 - 2] >= 0)) ++crossings;
+        if (abs(heard[i * 2]) > *peak) *peak = abs(heard[i * 2]);
+    }
+    return *peak ? crossings * 48000.0 / 2 / (to - from) : 0;
+}
+
+/* A steady tone obeys x[n+1] = 2 cos(w) x[n] - x[n-1]; a click, a hole or a repeated piece does not. */
+static int clicks(int from, int to, double hz) {
+    const double k = 2 * cos(2 * 3.14159265358979 * hz / 48000);
+    int bad = 0;
+    for (int i = from + 1; i + 1 < to; ++i) {
+        if (fabs(k * heard[i * 2] - heard[i * 2 - 2] - heard[i * 2 + 2]) > 120) ++bad; /* resampling alone gives up to 60 */
+    }
+    return bad;
+}
+
+static void wait_launch(void) { for (int i = 0; i < 100 && hub.elf.busy; ++i) { usleep(20 * 1000); nm_hub_tick(&hub); } }
+
 static int select_row(const char *text) { /* cursor onto the row containing text */
     render();
     for (int i = 0; i < NC_ROWS; ++i) {
@@ -84,7 +175,59 @@ int main(int argc, char **argv) {
     nm_settings_clamp(&settings);
     CHECK(settings.scale == 130 && settings.opacity == 50 && settings.theme >= 0 && settings.theme < 8,
           "settings: clamp");
+    {
+        FILE *old = fopen(path, "w"); /* as written by 0.11 */
+        fputs("renderer=1\ntheme=1\nopacity=95\nvolume=40\nhome_mode=0\n", old);
+        fclose(old);
+        nm_settings_defaults(&settings);
+        nm_settings_load(path, &settings);
+        CHECK(settings.home_mode == NM_HOME_WINDOW && settings.theme == 5 && settings.opacity == 90 && settings.volume == 40,
+              "settings: 0.11 defaults move to the new look");
+        old = fopen(path, "w");
+        fputs("theme=3\nopacity=70\nhome_mode=2\nlast_tab=4\n", old);
+        fclose(old);
+        nm_settings_load(path, &settings);
+        CHECK(settings.last_tab == 5 && settings.home_mode == 2 && settings.theme == 3 && settings.opacity == 70, "settings: own 0.11 choices are kept");
+        settings.home_mode = NM_HOME_TOOLBOX;
+        nm_settings_save(path, &settings);
+        nm_settings_load(path, &settings);
+        CHECK(settings.home_mode == NM_HOME_TOOLBOX, "settings: Toolbox page can be chosen again");
+    }
     nm_settings_defaults(&settings);
+
+    printf("-- artwork\n");
+    {
+        const uint8_t cyan[3] = {0, 200, 255}, red[3] = {255, 40, 40};
+        char skin[256], file[300];
+        snprintf(skin, sizeof(skin), "%s/skin", dir);
+        CHECK(nm_skin_ensure(skin, cyan, 90) == 0, "artwork drawn");
+        int bad = 0;
+        for (int i = 0; i < NM_IMG_COUNT; ++i) {
+            unsigned char head[8] = {0};
+            snprintf(file, sizeof(file), "%s/%02d.png", skin, i);
+            FILE *f = fopen(file, "rb");
+            if (!f || fread(head, 1, 8, f) != 8 || memcmp(head, "\x89PNG\r\n\x1a\n", 8) != 0) ++bad;
+            if (f) fclose(f);
+        }
+        CHECK(bad == 0, "every image is a PNG file");
+        CHECK(nm_skin_id(cyan, 90) != nm_skin_id(red, 90) && nm_skin_id(cyan, 90) != nm_skin_id(cyan, 80) &&
+                  nm_skin_id(cyan, 90) != 0, "colour and opacity change the artwork id");
+        nm_skin_job job;
+        CHECK(nm_skin_begin(&job, skin, red, 90) == NM_SKIN_MORE && nm_skin_step(&job) == NM_SKIN_MORE, "new colour starts drawing");
+        CHECK(nm_skin_begin(&job, skin, red, 90) == NM_SKIN_CRASHED, "a set that never got finished is not tried again");
+        CHECK(nm_skin_begin(&job, skin, cyan, 90) == NM_SKIN_MORE, "another colour is");
+        nm_skin_cancel(&job);
+        CHECK(nm_skin_begin(&job, skin, cyan, 90) == NM_SKIN_MORE, "a normal stop does not count as a crash");
+        nm_skin_cancel(&job);
+        CHECK(nm_skin_ensure("/proc/nope/skin", cyan, 90) != 0, "a folder that cannot be written is reported");
+    }
+
+    static char elf_root[256];
+    snprintf(elf_root, sizeof(elf_root), "%s/console", dir);
+    nm_elf_root = elf_root;
+    mkdir(elf_root, 0777);
+    make_file(elf_root, "/data/OnionHEN/galaxymenu/x", "", 0);
+    make_file(elf_root, "/system_tmp/onionhen/pid/x", "", 0);
 
     char music_dir[256];
     snprintf(music_dir, sizeof(music_dir), "%s/music", dir);
@@ -235,6 +378,205 @@ int main(int argc, char **argv) {
         int v = music.volume;
         key(NC_KEY_RIGHT);
         CHECK(music.volume == v + 5 && settings.volume == music.volume, "volume up 5");
+    }
+
+    printf("-- sound goes to the system UI\n");
+    if (music.count >= 2) {
+        pthread_t thread;
+        int peak = 0;
+        nm_host_null_audio = 0;
+        pthread_create(&thread, NULL, player, NULL);
+        hub.cursor[NM_TAB_MUSIC] = 0;
+        settings.volume = 100;
+        nm_music_set_volume(&music, 100);
+        key(NC_KEY_CROSS);
+        usleep(100 * 1000);
+        nm_hub_tick(&hub);
+        CHECK(render()->audio_port != 0 && screen.audio_port == (uint32_t)nm_audio_port, "port is published");
+        usleep(500 * 1000);
+        nm_host_stall_ms = 450;
+        usleep(800 * 1000);
+        double pitch = heard_pitch(12000, heard_frames, &peak);
+        printf("       %d frames, %.0f Hz, peak %d, %u gaps\n", heard_frames, pitch, peak, player_stats.gaps);
+        CHECK(heard_frames > 30000 && fabs(pitch - 880) < 12, "first track arrives with the right pitch (22 kHz mono file)");
+        CHECK(peak > 2000 && player_stats.gaps == 0 && player_opens == 1, "loud enough, no gaps, one port");
+        printf("       %d clicks, lowest queue %u of %d\n", clicks(4000, heard_frames, 880), player_stats.lowest, NM_AUDIO_QUEUE);
+        CHECK(clicks(4000, heard_frames, 880) == 0, "not a single click, although the decoder hung for 0.45 s");
+        CHECK(music.pos_ms >= 700 && music.pos_ms <= 1500, "clock shows what is heard");
+        nm_music_set_volume(&music, 0);
+        usleep(150 * 1000);
+        int quiet;
+        (void)heard_pitch(heard_frames - 1024, heard_frames, &quiet);
+        CHECK(quiet == 0, "volume acts at once in spite of the queue");
+        nm_music_set_volume(&music, 100);
+        usleep(100 * 1000);
+        const int at = heard_frames;
+        key(NC_KEY_R1);
+        usleep(1200 * 1000);
+        pitch = heard_pitch(at + 20000, heard_frames, &peak);
+        CHECK(fabs(pitch - 440) < 8 && player_opens == 1, "next track, same connection (44 kHz stereo file)");
+        key(NC_KEY_SQUARE);
+        usleep(100 * 1000);
+        const int paused = heard_frames;
+        usleep(200 * 1000);
+        CHECK(heard_frames == paused, "pause goes quiet");
+        key(NC_KEY_SQUARE);
+        usleep(400 * 1000);
+        CHECK(heard_frames > paused, "and comes back");
+        player_stop = true; /* the system UI restarts */
+        pthread_join(thread, NULL);
+        CHECK(player_closes == 1, "player lets go of the audio port");
+        usleep(200 * 1000);
+        player_stop = false;
+        heard_frames = 0;
+        pthread_create(&thread, NULL, player, NULL);
+        usleep(700 * 1000);
+        CHECK(heard_frames > 9000 && player_opens == 2, "music goes on after the system UI restarted");
+        key(NC_KEY_TRIANGLE);
+        usleep(500 * 1000);
+        nm_hub_tick(&hub);
+        CHECK(nm_audio_port == 0 && player_closes == 2 && render()->audio_port == 0, "stop closes everything");
+        fake_open = (int)0x80260011;
+        key(NC_KEY_CROSS);
+        usleep(500 * 1000);
+        CHECK(music.state == NM_MUSIC_STOPPED && strstr(render()->status, "0x80260011"), "a refused audio port is shown");
+        fake_open = 7;
+        player_stop = true;
+        pthread_join(thread, NULL);
+        nm_host_null_audio = 1;
+    }
+
+    printf("-- ELF Loader tab\n");
+    {
+        struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+        socklen_t len = sizeof(a);
+        pthread_t thread;
+        loader_fd = socket(AF_INET, SOCK_STREAM, 0);
+        CHECK(bind(loader_fd, (struct sockaddr *)&a, sizeof(a)) == 0 && listen(loader_fd, 4) == 0, "fake loader listens");
+        getsockname(loader_fd, (struct sockaddr *)&a, &len);
+        nm_elf_port = ntohs(a.sin_port);
+        pthread_create(&thread, NULL, loader, NULL);
+
+        to_tab(NM_TAB_ELF);
+        render();
+        CHECK(hub.elf.count == 0 && has_row("No ELF files"), "empty list explains where files go");
+        key(NC_KEY_CROSS);
+        CHECK(!hub.elf.busy, "Cross on an empty list does nothing");
+
+        make_file(elf_root, "/data/OnionHEN/galaxymenu/elf/My tool 100%.elf", "\x7f" "ELF", 200000);
+        make_file(elf_root, "/data/OnionHEN/payloads/auto.elf", "\x7f" "ELF", 5000);
+        make_file(elf_root, "/mnt/usb0/fan.ELF", "\x7f" "ELF", 3 << 20);
+        make_file(elf_root, "/mnt/usb0/payloads/fake.elf", "not an elf", 5000);
+        make_file(elf_root, "/mnt/usb0/._fan.elf", "\x7f" "ELF", 5000);
+        make_file(elf_root, "/mnt/usb0/readme.txt", "hello", 5000);
+        make_file(elf_root, "/mnt/usb1/OnionHEN/payloads/plug.elf", "\x7f" "ELF .onion_plugin", 5000);
+        hub.next_elf_scan = 0;
+        nm_hub_tick(&hub);
+        render();
+        CHECK(hub.elf.count == 5, "new files show up by themselves");
+        CHECK(strcmp(hub.elf.files[0].name, "My tool 100%.elf") == 0 && strcmp(hub.elf.files[0].source, "Console") == 0 &&
+                  strcmp(hub.elf.files[1].source, "Autostart") == 0 && strcmp(hub.elf.files[2].source, "USB 0") == 0 &&
+                  strcmp(hub.elf.files[4].source, "USB 1") == 0, "console first, then the drives");
+        CHECK(strcmp(screen.rows[0].c1, "196 KB") == 0 && strcmp(screen.rows[2].c1, "3.0 MB") == 0, "file sizes");
+
+        CHECK(select_row("My tool"), "found the file");
+        key(NC_KEY_CROSS);
+        CHECK(strcmp(render()->rows[0].c1, "starting...") == 0, "shows that it is starting");
+        key(NC_KEY_CROSS);
+        wait_launch();
+        CHECK(strstr(loader_line, "file:/") == loader_line && strstr(loader_line, "/elf/My%20tool%20100%25.elf") != NULL, "loader gets the encoded path");
+        CHECK(strcmp(render()->rows[0].c1, "running") == 0 && hub.elf.files[0].pid == loader_child, "running, with its pid");
+        nm_elf_file other = hub.elf.files[0];
+        hub.elf.count = 0; /* as after a plugin restart */
+        nm_elf_scan(&hub.elf);
+        CHECK(hub.elf.files[0].pid == other.pid && hub.elf.files[0].state == NM_ELF_RUNNING, "found again through its record");
+        key(NC_KEY_CROSS);
+        CHECK(kill(other.pid, 0) == 0 && hub.confirm, "stopping asks first");
+        key(NC_KEY_DOWN);
+        key(NC_KEY_UP);
+        key(NC_KEY_CROSS);
+        CHECK(kill(other.pid, 0) == 0, "moving away cancels it");
+        key(NC_KEY_CROSS);
+        int status = 0;
+        CHECK(waitpid(other.pid, &status, 0) == other.pid && WIFSIGNALED(status), "second Cross stops it");
+        CHECK(hub.elf.files[0].state == NM_ELF_IDLE, "back to idle");
+
+        key(NC_KEY_CROSS);
+        wait_launch();
+        kill(hub.elf.files[0].pid, SIGKILL);
+        waitpid(hub.elf.files[0].pid, &status, 0);
+        nm_elf_scan(&hub.elf);
+        CHECK(strcmp(render()->rows[0].c1, "finished") == 0, "notices when it ends by itself");
+
+        loader_line[0] = '\0';
+        CHECK(select_row("fake"), "found the fake");
+        key(NC_KEY_CROSS);
+        wait_launch();
+        CHECK(strstr(render()->status, "not an ELF") && !loader_line[0], "a file that is no ELF never reaches the loader");
+        CHECK(select_row("plug"), "found the plugin");
+        key(NC_KEY_CROSS);
+        wait_launch();
+        CHECK(strstr(render()->status, "OnionHEN plugin") && !loader_line[0], "OnionHEN plugins are refused");
+        loader_refuses = 1;
+        CHECK(select_row("auto"), "found the autostart file");
+        key(NC_KEY_CROSS);
+        wait_launch();
+        CHECK(strstr(render()->status, "could not start") && hub.elf.files[1].state == NM_ELF_IDLE, "a refusal is reported");
+
+        CHECK(select_row("fan"), "cursor on the USB file");
+        char gone[300];
+        snprintf(gone, sizeof(gone), "%s/data/OnionHEN/galaxymenu/elf/My tool 100%%.elf", elf_root);
+        remove(gone);
+        hub.next_elf_scan = 0;
+        nm_hub_tick(&hub);
+        CHECK(hub.elf.count == 4 && strcmp(hub.elf.files[hub.cursor[NM_TAB_ELF]].name, "fan.ELF") == 0, "cursor stays on its file");
+        for (int i = 0; i < 30; ++i) {
+            char name[64];
+            snprintf(name, sizeof(name), "/mnt/usb0/elf/many%02d.elf", i);
+            make_file(elf_root, name, "\x7f" "ELF", 5000);
+        }
+        (void)nm_elf_scan(&hub.elf);
+        int bad = 0;
+        for (int i = 0; i < 80; ++i) { key(i < 40 ? NC_KEY_DOWN : NC_KEY_UP); render(); if (screen.selected >= 9 || !screen.rows[screen.selected].c0[0]) ++bad; }
+        CHECK(hub.elf.count == 34 && bad == 0, "long lists scroll");
+        close(loader_fd);
+    }
+
+    printf("-- layout\n");
+    {
+        static nm_elem out[NM_EL_COUNT];
+        nm_live_v1 live;
+        /* 8 pixels: the frame's glow fades out in a see-through margin. */
+        int outside = 0, switches = 0, sliders = 0;
+        nm_hub_live(&hub, &live);
+        CHECK(live.magic == NM_LIVE_MAGIC, "equalizer data");
+        for (int scale = 70; scale <= 130; scale += 10) {
+            settings.scale = scale;
+            for (int t = 0; t < NM_TAB_COUNT; ++t) {
+                to_tab(t);
+                render();
+                nm_view_build(&screen, &live, 1920, 1080, 1, out);
+                for (int i = 0; i < NM_EL_COUNT; ++i) {
+                    if (out[i].visible && (out[i].x < -8 || out[i].y < -8 || out[i].x + out[i].w > 1928 ||
+                                           out[i].y + out[i].h > 1088)) {
+                        if (outside++ < 12) printf("       size %d tab %d element %d kind %d: %.0f,%.0f %.0fx%.0f\n", scale, t, i, out[i].kind,
+                                                  out[i].x, out[i].y, out[i].w, out[i].h);
+                    }
+                }
+                for (int i = 0; i < NC_ROWS; ++i) {
+                    switches += screen.row_kind[i] == NM_ROW_TOGGLE;
+                    sliders += screen.row_kind[i] == NM_ROW_SLIDER;
+                }
+            }
+        }
+        CHECK(outside == 0, "nothing leaves the screen at any size");
+        CHECK(switches > 0 && sliders > 0, "switches and sliders are drawn as such");
+        settings.scale = 100;
+        to_tab(NM_TAB_SETTINGS);
+        const int search = render()->home_search;
+        CHECK(select_row("set up the display"), "found the home screen setup row");
+        key(NC_KEY_CROSS);
+        CHECK(render()->home_search != search, "asks the renderer to look for the layer again");
     }
 
     printf("-- close and shutdown\n");

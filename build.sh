@@ -4,6 +4,10 @@
 #   PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk \
 #   ./build.sh /path/to/onionHEN /path/to/onionHEN-plugin-sdk
 #
+# OnionHEN stopped publishing its source after v1.0.0-beta2, the last GPL-3.0 version:
+#   git clone -b v1.0.0-beta2 https://github.com/aydencharles/onionHEN
+# A checkout of the main branch has no source; this script then switches it to that tag.
+#
 # The OnionHEN checkout gets one extra add_subdirectory() line and its own
 # util/daemon/bootstrapper/unpacker targets are skipped (they need extra blobs).
 set -euo pipefail
@@ -13,6 +17,13 @@ ONION="${1:?path to an onionHEN checkout}"
 SDK="${2:?path to an onionHEN-plugin-sdk checkout}"
 : "${PS5_PAYLOAD_SDK:?set PS5_PAYLOAD_SDK}"
 LISTS="${ONION}/source/CMakeLists.txt"
+ONION_TAG=v1.0.0-beta2
+
+if [ ! -f "${LISTS}" ]; then
+  echo "No OnionHEN source in ${ONION}, fetching ${ONION_TAG}"
+  git -C "${ONION}" fetch --depth 1 origin "refs/tags/${ONION_TAG}:refs/tags/${ONION_TAG}"
+  git -C "${ONION}" checkout -q "${ONION_TAG}"
+fi
 
 sed -i -E 's/^add_subdirectory\((util|daemon|bootstrapper|unpacker)\)/# &/' "${LISTS}"
 grep -q 'GALAXYMENU_DIR' "${LISTS}" ||

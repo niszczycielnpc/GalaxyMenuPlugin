@@ -894,7 +894,7 @@ static void render_main(nc_app *app, nc_screen_v1 *screen) {
     row(screen, 6, NC_STYLE_DIM, "Firmware", app->client.firmware > 0 ? text : "?", "");
     if (app->client.turbo_probed) {
         row(screen, 7, NC_STYLE_DIM, "Scan engine",
-            app->client.turbo_engines ? "Turbo (results stay in ps5debug-NG)" : "Classic", "");
+            app->client.turbo_engines ? "Turbo" : "Classic", "");
     }
     screen->selected = (uint8_t)app->cursor[NC_SCR_MAIN];
     snprintf(screen->footer, sizeof(screen->footer), "Cross: select    Circle: close");

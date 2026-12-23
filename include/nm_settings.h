@@ -9,6 +9,7 @@ enum { NM_REPEAT_OFF, NM_REPEAT_ALL, NM_REPEAT_ONE, NM_REPEAT_SHUFFLE, NM_REPEAT
 #define NM_SCALE_MIN 70
 #define NM_SCALE_MAX 130
 #define NM_OPACITY_MIN 50
+#define NM_SETTINGS_VERSION 3
 
 typedef struct nm_theme { const char *name; uint8_t rgb[3]; } nm_theme;
 extern const nm_theme nm_themes[NM_THEME_COUNT];
@@ -23,6 +24,7 @@ typedef struct nm_settings {
     int repeat;      /* NM_REPEAT_* */
     int last_tab;    /* tab shown when the menu opens */
     int home_mode;   /* NM_HOME_* (nm_proto.h) */
+    int version;     /* layout of the saved file: NM_SETTINGS_VERSION */
 } nm_settings;
 
 void nm_settings_defaults(nm_settings *s);

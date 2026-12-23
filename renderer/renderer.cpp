@@ -1,11 +1,12 @@
 /*
  * Galaxy menu renderer - runs inside SceShellUI.
  *
- * A dumb terminal for the plugin process: it draws the window that
- * screen.bin describes (title, tab bar, twelve three-column rows, status line
- * and footer) as PUI panels and labels on the "Game" scene, centred on the
- * screen, in the theme colour / size / opacity the plugin asks for. It also
- * draws the screen effects (scanlines, vignette, tint, bars, dim) from fx.bin
+ * A dumb terminal for the plugin process. screen.bin says what the menu holds,
+ * nm_view.h turns that into images, bars and texts, and this module keeps a
+ * matching set of PUI widgets up to date. In a game they live on the "Game"
+ * layer; on the home screen on a system layer that lies above it (see "the
+ * home screen layer" below), with the controller kept away from the home
+ * screen while the menu is open. It also draws the screen effects from fx.bin
  * and reports pad presses back through input.bin. All menu logic lives in the
  * plugin process.
  *
@@ -19,6 +20,7 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <type_traits>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -32,7 +34,9 @@ extern "C" {
 }
 
 #include "fx_state.h"
+#include "nm_player.h"
 #include "nm_proto.h"
+#include "nm_view.h"
 
 #ifndef NM_PLUGIN_ID
 #define NM_PLUGIN_ID "GLXY00001"
@@ -44,6 +48,7 @@ namespace {
 const char *const kDirCandidates[] = {"/user/data/OnionHEN/galaxymenu", "/data/OnionHEN/galaxymenu"};
 char g_dir[64], g_scene_path[48] = "Game";
 char g_log_path[96], g_screen_path[96], g_input_path[96], g_input_tmp_path[96], g_fx_path[96];
+char g_live_path[96], g_layer_path[96];
 
 bool pick_directory() {
   for (const char *dir : kDirCandidates) {
@@ -58,6 +63,8 @@ bool pick_directory() {
     snprintf(g_input_path, sizeof(g_input_path), "%s/input.bin", dir);
     snprintf(g_input_tmp_path, sizeof(g_input_tmp_path), "%s/input.tmp", dir);
     snprintf(g_fx_path, sizeof(g_fx_path), "%s/fx.bin", dir);
+    snprintf(g_live_path, sizeof(g_live_path), "%s/live.bin", dir);
+    snprintf(g_layer_path, sizeof(g_layer_path), "%s/home_layer.txt", dir);
     return true;
   }
   return false;
@@ -87,6 +94,7 @@ MonoObject *(*mono_string_new)(MonoDomain *, const char *);
 uint64_t (*mono_compile_method)(MonoMethod *);
 uint32_t (*mono_gchandle_new)(MonoObject *, int);
 MonoObject *(*mono_gchandle_get_target)(uint32_t);
+void (*mono_gchandle_free)(uint32_t); /* optional */
 /* Optional, only used to log what the system UI offers (scene.txt / "scenes:" lines). */
 void *(*mono_class_get_methods)(MonoClass *, void **);
 const char *(*mono_method_get_name)(MonoMethod *);
@@ -100,15 +108,26 @@ int (*sceUserServiceGetInitialUser)(int *);
 int (*scePadGetHandle)(int, int, int);
 int (*scePadOpen)(int, int, int, void *);
 int (*scePadReadState)(int, void *);
+int (*sceAudioOutInit)();
+int (*sceAudioOutOpen)(int, int, int, uint32_t, uint32_t, uint32_t);
+int (*sceAudioOutOutput)(int, const void *);
+int (*sceAudioOutClose)(int);
+int (*scePthreadSetprio)(void *, int); /* optional */
+void *(*scePthreadSelf)();
+volatile int g_audio_port; /* from screen.bin, read by the sound thread */
+volatile bool g_audio_stop;
 
 MonoDomain *g_domain;
-MonoClass *g_widget_class, *g_panel_class, *g_label_class, *g_color_class, *g_font_class, *g_scene_class;
+MonoClass *g_widget_class, *g_panel_class, *g_image_class, *g_label_class, *g_color_class, *g_font_class, *g_scene_class;
+MonoMethod *g_image_load; /* ImageBox.LoadAsync(uri), null: no artwork */
 MonoMethod *g_append_child, *g_find_by_name, *g_remove_from_parent, *g_color_ctor, *g_font_ctor;
 uint32_t g_game_handle;                /* scene the window is drawn on right now */
-uint32_t g_handle_game, g_handle_home; /* "Game" layer / root container (home screen) */
+uint32_t g_handle_game, g_handle_home; /* "Game" layer / layer above the home screen (0: not known yet) */
+MonoClass *g_layers;                   /* LayerManager */
+MonoMethod *g_find_scene;              /* LayerManager.FindContainerSceneByPath */
 MonoMethod *g_is_game_focus;           /* LayerManager.IsGameLayerFullScreenFocused */
 bool g_scene_fixed;                    /* scene.txt picked one scene */
-int g_scene_active, g_scene_want;      /* 0: game layer, 1: root container */
+int g_scene_active, g_scene_want;      /* 0: game layer, 1: home screen layer */
 
 void (*g_prev_update)(MonoObject *);
 volatile bool g_armed;
@@ -168,6 +187,12 @@ void set_string(MonoClass *klass, MonoObject *obj, const char *name, const char 
   invoke(setter(klass, name), obj, args);
 }
 
+void set_bool(MonoClass *klass, MonoObject *obj, const char *name, bool value) {
+  uint8_t raw = value ? 1 : 0;
+  void *args[1] = {&raw};
+  invoke(setter(klass, name), obj, args);
+}
+
 /* UIColor is a struct: construct it in a box and pass the unboxed data. */
 void set_color(MonoClass *klass, MonoObject *obj, const char *name, const uint8_t rgba[4]) {
   MonoObject *boxed = mono_object_new(g_domain, g_color_class);
@@ -195,182 +220,140 @@ MonoObject *find_widget(MonoObject *root, const char *name) {
   return invoke(g_find_by_name, root, args);
 }
 
-/* ---- the window: a fixed set of widgets, created when the menu opens ---- */
+/* ---- artwork: skin/NN.png from the plugin, copied to where image widgets can load it ---- */
 
-enum { kPanelBg, kPanelTitle, kPanelLine, kPanelHighlight, kPanelFooter, kPanelTabBar, kPanelTabSel,
-       kPanelCount };
-enum { kLabelTitle, kLabelSubtitle, kLabelStatus, kLabelFooter, kLabelTabs, /* NM_TABS of them */
-       kLabelRows = kLabelTabs + NM_TABS, /* then 3 per row */
-       kLabelCount = kLabelRows + NC_ROWS * 3 };
-constexpr int kWidgetCount = static_cast<int>(kPanelCount) + static_cast<int>(kLabelCount);
-constexpr int kPerFrame = 16; /* widgets created/removed per frame, to avoid hitches */
+/* Image widgets hang the system UI when they are pointed at /data, so the files go
+ * to ShellUI's own scratch folder first, and only a verified copy is ever used. */
+const char *const kArtDirs[] = {"/Temp", "/download", "/system_tmp"};
+const char *g_art_dir;
+uint32_t g_art_ready, g_art_copying; /* skin ids: usable set / set being copied */
+int g_art_next, g_art_dir_index;
+bool g_art_failed;
 
-uint8_t g_style_color[4][4] = {
-    {236, 238, 242, 255}, /* normal */
-    {140, 146, 158, 255}, /* dim */
-    {96, 224, 150, 255},  /* accent: follows the theme colour */
-    {255, 150, 90, 255}}; /* warn */
-const uint8_t kTitleColor[4] = {255, 255, 255, 255};
-
-struct Box { float x, y, w, h; };
-
-struct Layout {
-  float scale; /* pixels per design unit: screen height / 1080 * window size */
-  Box window;
-  Box panels[kPanelCount];
-  Box labels[kLabelCount];
-  int font[kLabelCount];
-  float row_y0, row_h, row_wide, tab_w;
-  uint8_t panel_color[kPanelCount][4];
-} g_layout;
-
-/* What the layout was built from; a change means rebuilding the whole window. */
-struct LayoutKey {
-  uint8_t scale, opacity, theme[3], tabs;
-  bool operator!=(const LayoutKey &o) const { return memcmp(this, &o, sizeof(*this)) != 0; }
-};
-LayoutKey g_key;
-
-LayoutKey key_of(const nm_screen_v1 &s) {
-  LayoutKey k;
-  memset(&k, 0, sizeof(k));
-  k.scale = s.scale_pct;
-  k.opacity = s.opacity_pct;
-  k.theme[0] = s.theme[0]; k.theme[1] = s.theme[1]; k.theme[2] = s.theme[2];
-  k.tabs = s.tab_count;
-  return k;
+void art_path(char *out, size_t size, const char *dir, uint32_t skin, int image) {
+  snprintf(out, size, "%s/gxm_%08x_%02d.png", dir, skin, image);
 }
 
-uint8_t brighten(uint8_t v) { return v < 90 ? static_cast<uint8_t>(v + 60) : v; }
-
-void make_layout(float W, float H, const nm_screen_v1 &s) {
-  Layout &l = g_layout;
-  const int pct = s.scale_pct < 70 ? 70 : (s.scale_pct > 130 ? 130 : s.scale_pct);
-  float k = H / 1080.0f * pct / 100.0f;
-  /* Design size is 1060 x 692; never let the window leave the screen. */
-  const float max_h = (H * 0.95f) / 692.0f, max_w = (W * 0.95f) / 1060.0f;
-  if (k > max_h) k = max_h;
-  if (k > max_w) k = max_w;
-  l.scale = k;
-  const float w = 1060 * k, h = 692 * k;
-  const float x = (W - w) / 2, y = (H - h) / 2; /* centred on the screen */
-  l.window = {x, y, w, h};
-
-  const uint8_t *t = s.theme;
-  const int opacity = s.opacity_pct < 50 ? 50 : (s.opacity_pct > 100 ? 100 : s.opacity_pct);
-  const uint8_t op = static_cast<uint8_t>(opacity * 255 / 100);
-  const uint8_t op2 = static_cast<uint8_t>(op + (255 - op) / 2);
-  const uint8_t bg[4] = {9, 11, 17, op}, top[4] = {24, 29, 43, op2};
-  const uint8_t line[4] = {t[0], t[1], t[2], 255}, hl[4] = {t[0], t[1], t[2], 80};
-  const uint8_t tabbar[4] = {16, 19, 29, op}, tabsel[4] = {t[0], t[1], t[2], 120};
-  memcpy(l.panel_color[kPanelBg], bg, 4);
-  memcpy(l.panel_color[kPanelTitle], top, 4);
-  memcpy(l.panel_color[kPanelLine], line, 4);
-  memcpy(l.panel_color[kPanelHighlight], hl, 4);
-  memcpy(l.panel_color[kPanelFooter], top, 4);
-  memcpy(l.panel_color[kPanelTabBar], tabbar, 4);
-  memcpy(l.panel_color[kPanelTabSel], tabsel, 4);
-  g_style_color[NC_STYLE_ACCENT][0] = brighten(t[0]); /* readable on the dark background */
-  g_style_color[NC_STYLE_ACCENT][1] = brighten(t[1]);
-  g_style_color[NC_STYLE_ACCENT][2] = brighten(t[2]);
-
-  l.panels[kPanelBg] = {x, y, w, h};
-  l.panels[kPanelTitle] = {x, y, w, 62 * k};
-  l.panels[kPanelLine] = {x, y + 62 * k, w, 3 * k};
-  l.panels[kPanelTabBar] = {x, y + 65 * k, w, 44 * k};
-  l.tab_w = s.tab_count ? w / s.tab_count : w;
-  l.panels[kPanelTabSel] = {x, y + 65 * k, l.tab_w, 44 * k};
-  l.panels[kPanelFooter] = {x, y + h - 46 * k, w, 46 * k};
-  l.row_y0 = y + 146 * k;
-  l.row_h = 38 * k;
-  l.row_wide = w - 48 * k;
-  l.panels[kPanelHighlight] = {x + 10 * k, l.row_y0, w - 20 * k, l.row_h};
-
-  const float pad = 24 * k;
-  l.labels[kLabelTitle] = {x + pad, y + 12 * k, w - 2 * pad, 40 * k};
-  l.font[kLabelTitle] = 27;
-  l.labels[kLabelSubtitle] = {x + pad, y + 113 * k, w - 2 * pad, 30 * k};
-  l.font[kLabelSubtitle] = 19;
-  l.labels[kLabelStatus] = {x + pad, l.row_y0 + NC_ROWS * l.row_h + 6 * k, w - 2 * pad, 30 * k};
-  l.font[kLabelStatus] = 20;
-  l.labels[kLabelFooter] = {x + pad, y + h - 37 * k, w - 2 * pad, 28 * k};
-  l.font[kLabelFooter] = 17;
-  for (int i = 0; i < NM_TABS; ++i) {
-    l.labels[kLabelTabs + i] = {x + i * l.tab_w + 14 * k, y + 65 * k, l.tab_w - 20 * k, 44 * k};
-    l.font[kLabelTabs + i] = 19;
+bool copy_file(const char *from, const char *to) {
+  static uint8_t buffer[32 * 1024];
+  const int in = open(from, O_RDONLY);
+  if (in < 0) return false;
+  const int out = open(to, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+  if (out < 0) { close(in); return false; }
+  ssize_t n;
+  off_t total = 0;
+  bool ok = true;
+  while (ok && (n = read(in, buffer, sizeof(buffer))) > 0) {
+    ok = write(out, buffer, n) == n;
+    total += n;
   }
-  const float col_x[3] = {pad, 590 * k, 906 * k};
-  const float col_w[3] = {556 * k, 306 * k, 138 * k};
-  for (int r = 0; r < NC_ROWS; ++r) {
-    for (int c = 0; c < 3; ++c) {
-      const int i = kLabelRows + r * 3 + c;
-      l.labels[i] = {x + col_x[c], l.row_y0 + r * l.row_h, col_w[c], l.row_h};
-      l.font[i] = 21;
+  close(in);
+  close(out);
+  struct stat st;
+  return ok && n == 0 && total > 0 && stat(to, &st) == 0 && st.st_size == total;
+}
+
+/* Copies a few files per frame. Returns true once the set for `skin` is usable,
+ * or when it is clear there will be no artwork (the menu then uses plain panels). */
+bool prepare_art(uint32_t skin) {
+  if (g_art_failed || !g_image_load || skin == NM_SKIN_NONE) return true;
+  if (skin == 0) return false; /* the plugin is still drawing it */
+  if (skin == g_art_ready) return true;
+  if (skin != g_art_copying) { g_art_copying = skin; g_art_next = 0; }
+  for (int i = 0; i < 6 && g_art_next < NM_IMG_COUNT; ++i) {
+    char from[128], to[128];
+    snprintf(from, sizeof(from), "%s/skin/%02d.png", g_dir, g_art_next);
+    art_path(to, sizeof(to), kArtDirs[g_art_dir_index], skin, g_art_next);
+    if (copy_file(from, to)) { ++g_art_next; continue; }
+    unlink(to);
+    logf("artwork: cannot copy %s to %s", from, to);
+    g_art_next = 0;
+    if (++g_art_dir_index >= static_cast<int>(sizeof(kArtDirs) / sizeof(kArtDirs[0]))) {
+      g_art_failed = true;
+      logf("artwork: no usable folder, drawing plain panels");
+      return true;
+    }
+    return false;
+  }
+  if (g_art_next < NM_IMG_COUNT) return false;
+  if (g_art_ready) {
+    for (int i = 0; i < NM_IMG_COUNT; ++i) {
+      char old[128];
+      art_path(old, sizeof(old), g_art_dir, g_art_ready, i);
+      unlink(old);
     }
   }
+  g_art_dir = kArtDirs[g_art_dir_index];
+  g_art_ready = skin;
+  logf("artwork: %d images ready in %s", NM_IMG_COUNT, g_art_dir);
+  return true;
 }
 
-void widget_name(int index, bool cell, char *out, size_t size) {
-  if (index < kPanelCount) snprintf(out, size, "id_nmnu_p%d", index);
-  else snprintf(out, size, cell ? "id_nmnu_l%d_cell" : "id_nmnu_l%d", index - kPanelCount);
+/* ---- widgets for the elements of nm_view.h ---- */
+
+constexpr float kOffScreen = -8192.0f; /* hidden widgets wait here */
+constexpr int kPerFrame = 20;          /* widgets created per frame, to avoid hitches */
+
+struct Slot {
+  uint32_t outer; /* the image / panel, or the cell a label sits in */
+  uint32_t label;
+  nm_elem shown;
+};
+Slot g_slots[NM_EL_COUNT];
+nm_elem g_elems[NM_EL_COUNT];
+bool g_window_shown;
+bool g_with_art; /* the window on screen was built with images */
+uint32_t g_holder; /* one see-through panel that carries the whole window */
+
+void drop_handle(uint32_t &handle) {
+  if (handle && mono_gchandle_free) mono_gchandle_free(handle);
+  handle = 0;
 }
 
-void add_window_panel(MonoObject *root, int index) {
-  MonoObject *panel = mono_object_new(g_domain, g_panel_class);
-  if (!panel) return;
-  mono_runtime_object_init(panel);
-  char name[32];
-  widget_name(index, false, name, sizeof(name));
-  const Box &b = g_layout.panels[index];
-  set_string(g_panel_class, panel, "Name", name);
-  set_float(g_panel_class, panel, "X", b.x);
-  /* The highlights start off screen until something is selected. */
-  set_float(g_panel_class, panel, "Y", (index == kPanelHighlight || index == kPanelTabSel) ? -4096.0f : b.y);
-  set_float(g_panel_class, panel, "Width", b.w);
-  set_float(g_panel_class, panel, "Height", b.h);
-  set_color(g_panel_class, panel, "BackgroundColor", g_layout.panel_color[index]);
-  set_int(g_panel_class, panel, "BackgroundVisibility", 1);
-  set_float(g_panel_class, panel, "BackgroundOpacity", 1.0f);
-  set_int(g_panel_class, panel, "BackgroundStyle", 1);
-  void *args[1] = {panel};
-  invoke(g_append_child, root, args);
+MonoObject *target_of(uint32_t handle) { return handle ? mono_gchandle_get_target(handle) : nullptr; }
+
+/* Creates a named Panel on `root`. rgba == nullptr leaves it transparent. */
+MonoObject *make_panel(MonoObject *root, const char *name, float x, float y, float w, float h, const uint8_t *rgba);
+
+MonoObject *make_image(MonoObject *parent, const char *name, const nm_elem &e, float y) {
+  MonoObject *box = mono_object_new(g_domain, g_image_class);
+  if (!box) return nullptr;
+  mono_runtime_object_init(box);
+  set_string(g_image_class, box, "Name", name);
+  set_float(g_image_class, box, "X", e.x);
+  set_float(g_image_class, box, "Y", y);
+  set_float(g_image_class, box, "Width", e.w);
+  set_float(g_image_class, box, "Height", e.h);
+  /* Hidden images wait off screen. Without this the system UI drops their pictures and
+   * loads them again when they come back, which shows as a blink. */
+  set_bool(g_image_class, box, "SuppressResourceCacheOut", true);
+  char path[128], uri[144];
+  art_path(path, sizeof(path), g_art_dir, g_art_ready, e.image);
+  snprintf(uri, sizeof(uri), "file://%s", path);
+  void *load_args[1] = {mono_string_new(g_domain, uri)};
+  invoke(g_image_load, box, load_args);
+  void *args[1] = {box};
+  invoke(g_append_child, parent, args);
+  return box;
 }
 
 /* A label sits in an invisible cell panel that fixes its position (the way
  * OnionHEN's monitor bar places its text). */
-void add_label(MonoObject *root, int label) {
-  const Box &b = g_layout.labels[label];
-  char name[32];
-
-  MonoObject *cell = mono_object_new(g_domain, g_panel_class);
-  if (!cell) return;
-  mono_runtime_object_init(cell);
-  widget_name(kPanelCount + label, true, name, sizeof(name));
-  set_string(g_panel_class, cell, "Name", name);
-  const float font_px = g_layout.font[label] * g_layout.scale;
-  set_float(g_panel_class, cell, "X", b.x);
-  set_float(g_panel_class, cell, "Y", b.y + (b.h - font_px * 1.3f) / 2);
-  set_float(g_panel_class, cell, "Width", b.w);
-  set_float(g_panel_class, cell, "Height", b.h);
-  set_int(g_panel_class, cell, "BackgroundVisibility", 0);
-  void *cell_args[1] = {cell};
-  invoke(g_append_child, root, cell_args);
-
+MonoObject *make_label(MonoObject *cell, const char *name, const nm_elem &e) {
   MonoObject *text = mono_object_new(g_domain, g_label_class);
-  if (!text) return;
+  if (!text) return nullptr;
   mono_runtime_object_init(text);
-  widget_name(kPanelCount + label, false, name, sizeof(name));
   set_string(g_label_class, text, "Name", name);
   set_int(g_label_class, text, "PositionType", 1);
   set_float(g_label_class, text, "MarginLeft", 0.0f);
   set_float(g_label_class, text, "MarginTop", 0.0f);
-  set_float(g_label_class, text, "Width", b.w);
-  set_string(g_label_class, text, "Text", "");
+  set_float(g_label_class, text, "Width", e.w);
+  set_string(g_label_class, text, "Text", e.text);
 
   /* UIFont is a struct like UIColor: (size, style 1 = bold, weight). */
   MonoObject *boxed = mono_object_new(g_domain, g_font_class);
   if (boxed) {
-    int32_t size = static_cast<int32_t>(font_px), style = 1, weight = 700;
+    int32_t size = static_cast<int32_t>(e.font), style = 1, weight = 700;
     void *font = mono_object_unbox(boxed);
     void *ctor_args[3] = {&size, &style, &weight};
     invoke(g_font_ctor, font, ctor_args);
@@ -379,111 +362,119 @@ void add_label(MonoObject *root, int label) {
   }
   set_int(g_label_class, text, "HorizontalAlignment", 0);
   set_int(g_label_class, text, "VerticalAlignment", 0);
-  set_color(g_label_class, text, "TextColor", label == kLabelTitle ? kTitleColor : g_style_color[0]);
+  set_color(g_label_class, text, "TextColor", e.rgba);
   set_int(g_label_class, text, "FitWidthToText", 0);
   set_int(g_label_class, text, "FitHeightToText", 1);
   set_int(g_label_class, text, "NumberOfLines", 1);
   void *args[1] = {text};
   invoke(g_append_child, cell, args);
+  return text;
 }
 
-void remove_widget(MonoObject *root, int index) {
+void create_element(MonoObject *holder, int index) {
+  const nm_elem &e = g_elems[index];
+  Slot &slot = g_slots[index];
+  slot.shown = e;
   char name[32];
-  widget_name(index, index >= kPanelCount, name, sizeof(name));
-  MonoObject *widget = find_widget(root, name);
-  if (widget) invoke(g_remove_from_parent, widget, nullptr);
+  snprintf(name, sizeof(name), "id_gxm_%d", index);
+  const float y = e.visible ? e.y : kOffScreen;
+  MonoObject *outer = nullptr;
+  if (e.kind == NM_E_IMAGE) {
+    if (!g_with_art) return; /* plain look: nothing to show here */
+    outer = make_image(holder, name, e, y);
+  } else {
+    outer = make_panel(holder, name, e.x, y, e.w, e.h, e.kind == NM_E_PANEL ? e.rgba : nullptr);
+  }
+  if (!outer) return;
+  slot.outer = mono_gchandle_new(outer, 0);
+  if (e.kind != NM_E_TEXT) return;
+  snprintf(name, sizeof(name), "id_gxm_t%d", index);
+  MonoObject *label = make_label(outer, name, e);
+  if (label) slot.label = mono_gchandle_new(label, 0);
+}
+
+int g_changed_images, g_changed_panels, g_changed_texts;
+
+/* Brings one widget in line with what the view asks for; touches only what differs. */
+void update_element(int index) {
+  const nm_elem &e = g_elems[index];
+  Slot &slot = g_slots[index];
+  nm_elem &was = slot.shown;
+  MonoObject *outer = target_of(slot.outer);
+  if (!outer) return;
+  MonoClass *klass = e.kind == NM_E_IMAGE ? g_image_class : g_panel_class;
+  const float y = e.visible ? e.y : kOffScreen, old_y = was.visible ? was.y : kOffScreen;
+  if (memcmp(&e, &was, sizeof(e)) != 0) ++(e.kind == NM_E_IMAGE ? g_changed_images : e.kind == NM_E_PANEL ? g_changed_panels : g_changed_texts);
+  if (y != old_y) set_float(klass, outer, "Y", y);
+  if (!e.visible) { was.visible = 0; return; } /* the rest can wait until it is shown */
+  if (e.x != was.x) set_float(klass, outer, "X", e.x);
+  if (e.w != was.w) set_float(klass, outer, "Width", e.w);
+  if (e.h != was.h) set_float(klass, outer, "Height", e.h);
+  const bool recolor = memcmp(e.rgba, was.rgba, sizeof(e.rgba)) != 0;
+  if (e.kind == NM_E_PANEL && recolor) set_color(g_panel_class, outer, "BackgroundColor", e.rgba);
+  if (e.kind == NM_E_TEXT) {
+    MonoObject *label = target_of(slot.label);
+    if (label) {
+      if (e.w != was.w) set_float(g_label_class, label, "Width", e.w);
+      if (strcmp(e.text, was.text) != 0) set_string(g_label_class, label, "Text", e.text);
+      if (recolor) set_color(g_label_class, label, "TextColor", e.rgba);
+    }
+  }
+  was = e;
 }
 
 /* ---- what is on screen vs. what the plugin wants ---- */
 
-nm_screen_v1 g_want;    /* latest screen.bin */
-int g_built;            /* widgets attached so far (0 .. kWidgetCount) */
-bool g_relayout;        /* take the window down and build it again */
-char g_shown_text[kLabelCount][168];
-uint8_t g_shown_style[kLabelCount];
-uint8_t g_shown_wide[NC_ROWS];
-int g_shown_selected = -2, g_shown_tab = -2;
+nm_screen_v1 g_want; /* latest screen.bin */
+nm_live_v1 g_live;   /* latest live.bin (equalizer bars) */
+int g_built;         /* elements created so far (0 .. NM_EL_COUNT) */
+bool g_relayout;     /* take the window down and build it again */
 bool g_dirty;
+float g_width, g_height; /* size the window was laid out for */
 
-void forget_shown() {
-  memset(g_shown_text, 0, sizeof(g_shown_text));
-  memset(g_shown_style, 0xff, sizeof(g_shown_style));
-  memset(g_shown_wide, 0xff, sizeof(g_shown_wide));
-  g_shown_selected = g_shown_tab = -2;
+/* What the widgets were built from; a change means building the window again. */
+struct LayoutKey {
+  uint32_t skin;
+  uint8_t scale, opacity, theme[3];
+  /* Field by field: the struct ends in padding, and memcmp would compare whatever is in there. */
+  bool operator==(const LayoutKey &) const = default;
+};
+static_assert(std::has_unique_object_representations_v<fx_state_v1>, "compared with memcmp");
+static_assert(std::has_unique_object_representations_v<nm_live_v1>, "compared with memcmp");
+LayoutKey g_key;
+
+LayoutKey key_of(const nm_screen_v1 &s) {
+  LayoutKey k{};
+  k.skin = s.skin;
+  k.scale = s.scale_pct;
+  k.opacity = s.opacity_pct;
+  memcpy(k.theme, s.theme, 3);
+  return k;
 }
 
-void apply_label(MonoObject *root, int label, const char *text, uint8_t style) {
-  if (style > 3) style = 0;
-  const bool text_changed = strncmp(g_shown_text[label], text, sizeof(g_shown_text[0]) - 1) != 0;
-  if (!text_changed && g_shown_style[label] == style) return;
-  char name[32];
-  widget_name(kPanelCount + label, false, name, sizeof(name));
-  MonoObject *widget = find_widget(root, name);
-  if (!widget) return;
-  if (text_changed) {
-    set_string(g_label_class, widget, "Text", text);
-    snprintf(g_shown_text[label], sizeof(g_shown_text[0]), "%s", text);
-  }
-  if (g_shown_style[label] != style) {
-    set_color(g_label_class, widget, "TextColor", g_style_color[style]);
-    g_shown_style[label] = style;
-  }
+void build_view() {
+  nm_view_build(&g_want, &g_live, g_width, g_height, g_with_art, g_elems);
 }
 
-/* A row that only uses its first column may run across the whole window. */
-void apply_row_width(MonoObject *root, int row, bool wide) {
-  if (g_shown_wide[row] == (wide ? 1 : 0)) return;
-  g_shown_wide[row] = wide ? 1 : 0;
-  const int label = kLabelRows + row * 3;
-  const float width = wide ? g_layout.row_wide : g_layout.labels[label].w;
-  char name[32];
-  widget_name(kPanelCount + label, true, name, sizeof(name));
-  MonoObject *cell = find_widget(root, name);
-  if (cell) set_float(g_panel_class, cell, "Width", width);
-  widget_name(kPanelCount + label, false, name, sizeof(name));
-  MonoObject *text = find_widget(root, name);
-  if (text) set_float(g_label_class, text, "Width", width);
+/* Takes the whole window off the screen at once: everything hangs on one panel. */
+void remove_window() {
+  MonoObject *holder = target_of(g_holder);
+  static int logs;
+  if (holder && logs < 40) { ++logs; logf("window: taken down"); }
+  if (holder) invoke(g_remove_from_parent, holder, nullptr);
+  drop_handle(g_holder);
+  for (Slot &slot : g_slots) { drop_handle(slot.outer); drop_handle(slot.label); }
+  g_built = 0;
+  g_window_shown = false;
 }
 
-void apply_screen(MonoObject *root) {
-  const nm_screen_v1 &s = g_want;
-  apply_label(root, kLabelTitle, s.title, 0);
-  apply_label(root, kLabelSubtitle, s.subtitle, NC_STYLE_DIM);
-  apply_label(root, kLabelStatus, s.status, s.status_style);
-  apply_label(root, kLabelFooter, s.footer, NC_STYLE_DIM);
-  for (int i = 0; i < NM_TABS; ++i) {
-    const bool used = i < s.tab_count;
-    /* The selected tab is white; the theme colour is the bar behind it. */
-    apply_label(root, kLabelTabs + i, used ? s.tabs[i] : "", i == s.tab_selected ? NC_STYLE_NORMAL : NC_STYLE_DIM);
-  }
-  for (int r = 0; r < NC_ROWS; ++r) {
-    const nc_row &row = s.rows[r];
-    apply_row_width(root, r, row.c1[0] == '\0' && row.c2[0] == '\0');
-    apply_label(root, kLabelRows + r * 3, row.c0, row.style);
-    apply_label(root, kLabelRows + r * 3 + 1, row.c1, row.style);
-    apply_label(root, kLabelRows + r * 3 + 2, row.c2, row.style == NC_STYLE_NORMAL ? NC_STYLE_DIM : row.style);
-  }
-  const int selected = s.selected < NC_ROWS ? s.selected : -1;
-  if (selected != g_shown_selected) {
-    char name[32];
-    widget_name(kPanelHighlight, false, name, sizeof(name));
-    MonoObject *bar = find_widget(root, name);
-    if (bar) {
-      set_float(g_panel_class, bar, "Y", selected < 0 ? -4096.0f : g_layout.row_y0 + selected * g_layout.row_h);
-      g_shown_selected = selected;
-    }
-  }
-  const int tab = s.tab_selected < s.tab_count ? s.tab_selected : -1;
-  if (tab != g_shown_tab) {
-    char name[32];
-    widget_name(kPanelTabSel, false, name, sizeof(name));
-    MonoObject *bar = find_widget(root, name);
-    if (bar) {
-      set_float(g_panel_class, bar, "X", g_layout.window.x + (tab < 0 ? 0 : tab) * g_layout.tab_w);
-      set_float(g_panel_class, bar, "Y", tab < 0 ? -4096.0f : g_layout.panels[kPanelTabSel].y);
-      g_shown_tab = tab;
-    }
-  }
+void note_update();
+
+void apply_screen() {
+  build_view();
+  g_changed_images = g_changed_panels = g_changed_texts = 0;
+  for (int i = 0; i < NM_EL_COUNT; ++i) update_element(i);
+  note_update();
 }
 
 bool read_screen(nm_screen_v1 *out) {
@@ -503,6 +494,10 @@ bool read_screen(nm_screen_v1 *out) {
   screen.footer[sizeof(screen.footer) - 1] = '\0';
   if (screen.tab_count > NM_TABS) screen.tab_count = NM_TABS;
   for (auto &tab : screen.tabs) tab[sizeof(tab) - 1] = '\0';
+  for (auto &text : screen.gauge_text) text[sizeof(text) - 1] = '\0';
+  for (auto &text : screen.side) text[sizeof(text) - 1] = '\0';
+  for (auto &text : screen.info_title) text[sizeof(text) - 1] = '\0';
+  for (auto &section : screen.info) for (auto &text : section) text[sizeof(text) - 1] = '\0';
   for (nc_row &row : screen.rows) {
     row.c0[sizeof(row.c0) - 1] = row.c1[sizeof(row.c1) - 1] = row.c2[sizeof(row.c2) - 1] = '\0';
   }
@@ -515,9 +510,19 @@ void remove_named(MonoObject *root, const char *name) {
   if (widget) invoke(g_remove_from_parent, widget, nullptr);
 }
 
+bool read_live(nm_live_v1 *out) {
+  const int fd = open(g_live_path, O_RDONLY);
+  if (fd < 0) return false;
+  nm_live_v1 live;
+  const ssize_t n = read(fd, &live, sizeof(live));
+  close(fd);
+  if (n != (ssize_t)sizeof(live) || live.magic != NM_LIVE_MAGIC) return false;
+  *out = live;
+  return true;
+}
+
 /* ---- panels ---- */
 
-/* Creates a named Panel on `root`. rgba == nullptr leaves it transparent. */
 MonoObject *make_panel(MonoObject *root, const char *name, float x, float y, float w, float h,
                        const uint8_t *rgba) {
   MonoObject *panel = mono_object_new(g_domain, g_panel_class);
@@ -633,14 +638,25 @@ bool read_state(fx_state_v1 *out) {
 
 nc_input_v1 g_input;
 bool g_input_dirty;
-int g_pad = -1;
+int g_pad = -1, g_pad_errors;
 bool g_pad_logged;
 uint32_t g_prev_buttons;
 int g_combo_frames, g_repeat_frames;
 uint32_t g_repeat_button;
 unsigned g_fast_poll; /* frames left of quick screen.bin polling after sending input */
 
+bool g_searching;            /* looking for the home screen layer: Cross / Circle answer it */
+int g_search_answer;         /* 1 yes, -1 cancel */
+bool g_combo_home;           /* the combo was pressed on the home screen */
+volatile bool g_block_input; /* the home screen must not see the controller */
+bool g_wait_release;         /* keep blocking until the buttons that closed the menu are up */
+int g_release_frames;
+uint32_t g_sent_sequence;    /* screen sequence when the last key went out */
+unsigned g_sent_frames;      /* frames since then without an answer */
+bool g_waiting_answer, g_plugin_silent;
+
 void push_key(uint16_t key) {
+  if (!g_waiting_answer) { g_waiting_answer = true; g_sent_sequence = g_want.sequence; g_sent_frames = 0; }
   g_input.events[g_input.count % NC_INPUT_RING] = key;
   ++g_input.count;
   g_input_dirty = true;
@@ -674,6 +690,10 @@ const struct { uint32_t mask; uint16_t key; bool repeats; } kKeys[] = {
     {0x800, NC_KEY_R1, true},      {0x100, NC_KEY_L2, false},    {0x200, NC_KEY_R2, false},
     {0x8, NC_KEY_OPTIONS, false}};
 
+/* False on the home screen while there is no layer for the window: a menu nobody
+ * can see must not react to someone moving around the home screen. */
+bool window_reachable() { return !g_home_front || g_scene_active == 1 || g_scene_fixed; }
+
 bool open_pad() {
   int user = -1;
   if (!sceUserServiceGetForegroundUser || sceUserServiceGetForegroundUser(&user) != 0 || user <= 0) {
@@ -692,21 +712,32 @@ bool open_pad() {
 
 void poll_pad() {
   const uint32_t combo = combo_mask(g_want.combo);
-  if (!scePadReadState || (!combo && !g_want.visible)) return;
+  if (!scePadReadState || (!combo && !g_want.visible && !g_block_input && !g_searching)) return;
   if (g_pad < 0 && !open_pad()) return;
 
   uint8_t data[512];
   memset(data, 0, sizeof(data));
-  if (scePadReadState(g_pad, data) != 0) { g_prev_buttons = 0; g_combo_frames = 0; return; }
+  if (scePadReadState(g_pad, data) != 0) {
+    g_prev_buttons = 0;
+    g_combo_frames = 0;
+    if (g_wait_release) { g_wait_release = false; g_release_frames = 1; } /* nothing left to wait for */
+    if (++g_pad_errors >= 60) { g_pad_errors = 0; g_pad = -1; } /* look the controller up again */
+    return;
+  }
+  g_pad_errors = 0;
   uint32_t buttons;
   memcpy(&buttons, data, sizeof(buttons));
+  /* The home screen gets the controller back once everything has been let go. */
+  if (g_wait_release && (((buttons & 0x1fffff) == 0 && ++g_release_frames > 3) || ++g_release_frames > 180)) g_wait_release = false;
 
   /* The combo fires once per hold, after ~0.1 s, so a brush of the buttons does nothing. */
   if (combo && (buttons & combo) == combo) {
     if (++g_combo_frames == 6) {
-      /* On the home screen the game layer is not drawn: open the Toolbox page instead. */
-      if (g_home_front && g_want.home_mode == NM_HOME_TOOLBOX) g_toolbox_req = true;
-      else if (!(g_home_front && g_want.home_mode == NM_HOME_OFF)) push_key(NC_KEY_COMBO);
+      /* The home screen has its own rules (Settings > Combo on the home screen opens). */
+      if (g_searching) g_search_answer = -1;
+      else if (!g_home_front) push_key(NC_KEY_COMBO);
+      else if (g_want.home_mode == NM_HOME_TOOLBOX) g_toolbox_req = true;
+      else if (g_want.home_mode == NM_HOME_WINDOW) g_combo_home = true;
     }
     g_prev_buttons = buttons;
     return;
@@ -714,7 +745,11 @@ void poll_pad() {
   const bool combo_was_held = g_combo_frames > 0;
   g_combo_frames = 0;
 
-  if (g_want.visible && !combo_was_held) {
+  if (g_searching) {
+    const uint32_t pressed = buttons & ~g_prev_buttons;
+    if (pressed & 0x4000) g_search_answer = 1;
+    else if (pressed & 0x2000) g_search_answer = -1;
+  } else if (g_want.visible && window_reachable() && !combo_was_held) {
     const uint32_t pressed = buttons & ~g_prev_buttons;
     for (const auto &k : kKeys) {
       if (pressed & k.mask) {
@@ -736,7 +771,45 @@ void poll_pad() {
   g_prev_buttons = buttons;
 }
 
-/* ---- which scene is on screen: game layer or home (root container) ---- */
+/* ---- notes for the log while the window is up: does something hide or rebuild it? ---- */
+
+struct Watch { int updates, images, panels, texts, visible, attached, lines; unsigned since; };
+Watch g_watch = {0, 0, 0, 0, -1, -1, 0, 0};
+
+void note_update() {
+  ++g_watch.updates;
+  g_watch.images += g_changed_images;
+  g_watch.panels += g_changed_panels;
+  g_watch.texts += g_changed_texts;
+}
+
+bool get_bool(MonoClass *klass, MonoObject *obj, const char *name, bool fallback) {
+  MonoObject *boxed = invoke(getter(klass, name), obj, nullptr);
+  return boxed ? *static_cast<uint8_t *>(mono_object_unbox(boxed)) != 0 : fallback;
+}
+
+void watch_window(unsigned frame) {
+  if (g_built != NM_EL_COUNT || g_watch.lines >= 80) return;
+  MonoObject *scene = mono_gchandle_get_target(g_game_handle), *holder = target_of(g_holder);
+  const int visible = scene ? get_bool(g_scene_class, scene, "ActualVisible", true) : 0;
+  const int attached = holder && invoke(getter(g_widget_class, "ParentBase"), holder, nullptr) ? 1 : 0;
+  if (visible != g_watch.visible || attached != g_watch.attached) {
+    ++g_watch.lines;
+    logf("watch: frame %u layer visible=%d window attached=%d", frame, visible, attached);
+    g_watch.visible = visible;
+    g_watch.attached = attached;
+  }
+  if (frame - g_watch.since < 600) return; /* ~10 s */
+  if (g_watch.updates) {
+    ++g_watch.lines;
+    logf("watch: %d updates in %u frames: %d images, %d bars, %d texts", g_watch.updates, frame - g_watch.since,
+         g_watch.images, g_watch.panels, g_watch.texts);
+  }
+  g_watch.updates = g_watch.images = g_watch.panels = g_watch.texts = 0;
+  g_watch.since = frame;
+}
+
+/* ---- which scene is on screen: game layer or home screen layer ---- */
 
 unsigned g_frame;
 void describe_scene(const char *label, MonoObject *scene);
@@ -751,35 +824,304 @@ bool game_in_front() {
 bool follow_scene() {
   if (g_scene_fixed || !g_is_game_focus) return false;
   if (g_frame % 6 == 0) {
+    static int differs;
     const bool home = !game_in_front();
-    if (home != g_home_front) {
+    if (home == g_home_front) {
+      if (differs > 0) logf("focus: ignored a short change (%d checks)", differs);
+      differs = 0;
+    } else if (++differs >= (g_built > 0 ? 5 : 1)) { /* an open window only moves when it is for real (~0.5 s) */
+      differs = 0;
       g_home_front = home;
       logf("focus: %s in front", home ? "home screen" : "game");
-      static int described;
-      if (home && described++ < 2 && g_handle_home) describe_scene("root container", mono_gchandle_get_target(g_handle_home));
-    }
-    const int want = (home && g_handle_home && g_want.home_mode == NM_HOME_WINDOW) ? 1 : 0;
-    if (want != g_scene_want) {
-      g_scene_want = want;
-      logf("scene: %s in front, drawing on %s", want ? "home screen" : "game", want ? "the root container" : "the game layer");
     }
   }
+  g_scene_want = (g_home_front && g_handle_home && g_want.home_mode == NM_HOME_WINDOW) ? 1 : 0;
   if (g_scene_want == g_scene_active) return false;
   MonoObject *root = root_widget();
-  bool clear = true;
+  remove_window();
   if (root) {
-    for (int i = 0; i < kPerFrame && g_built > 0; ++i) remove_widget(root, --g_built);
-    clear = g_built == 0 && remove_panels(root, kPerFrame);
+    if (!remove_panels(root, 64)) return true;
   } else {
-    g_built = 0; g_panel_count = 0;
+    g_panel_count = 0;
   }
-  if (!clear) return true;
   g_game_handle = g_scene_want ? g_handle_home : g_handle_game;
   g_scene_active = g_scene_want;
-  forget_shown();
+  logf("scene: drawing on the %s", g_scene_active ? "home screen layer" : "game layer");
   g_plan_size = g_plan_done = 0;
   g_rebuild = g_dirty = true;
   return true;
+}
+
+/* ---- the home screen layer ----
+ *
+ * The system UI is a stack of layers and the game layer is not shown on the home
+ * screen. Which of the layers above it exists and is drawn differs between
+ * firmwares, and code cannot tell whether something is really visible. So the
+ * first time, a small box appears on one layer after the other and the user
+ * presses Cross when it can be seen. The answer is kept in home_layer.txt.
+ *
+ * A name with a "+" means: not on the layer itself but on a scene of our own
+ * added to it. "(root)" is the container that holds all layers. */
+
+const char *const kLayerNames[] = {
+    "SystemOverlay", "SystemFG", "SystemOverlay+", "Notification", "(root)+", "Impose", "SystemAlert", "PSMenu",
+    "SystemDialog", "Overlay", "Dialog", "System", "Notification+", "SystemFG+", "TopMenu", "ShellApp", "TopMenu+", "(root)"};
+constexpr int kLayerCount = static_cast<int>(sizeof(kLayerNames) / sizeof(kLayerNames[0]));
+constexpr int kSearchFrames = 240; /* about four seconds per layer */
+
+int g_search_list[kLayerCount], g_search_count, g_search_index;
+unsigned g_search_frames;
+uint32_t g_search_scene, g_search_previous; /* handles: layer shown now / the one before */
+int g_search_shown_index, g_search_previous_index;
+uint32_t g_search_box;
+bool g_saved_layer_tried;
+int g_seen_home_search = -1;
+
+MonoObject *find_container(const char *name) {
+  if (strncmp(name, "(root)", 6) == 0) {
+    return g_layers ? invoke(mono_class_get_method_from_name(g_layers, "FindRootContainerScene", 0), nullptr, nullptr) : nullptr;
+  }
+  char plain[48];
+  snprintf(plain, sizeof(plain), "%s", name);
+  char *plus = strchr(plain, '+');
+  if (plus) *plus = '\0';
+  void *args[1] = {mono_string_new(g_domain, plain)};
+  return invoke(g_find_scene, nullptr, args);
+}
+
+/* The scene to draw on for one entry of kLayerNames, or null. */
+MonoObject *open_layer(const char *name) {
+  MonoObject *container = find_container(name);
+  if (!container || !strchr(name, '+')) return container;
+  MonoMethod *add = mono_object_get_class
+                        ? mono_class_get_method_from_name(mono_object_get_class(container), "AddScene", 1)
+                        : nullptr;
+  if (!add) return nullptr;
+  MonoObject *scene = mono_object_new(g_domain, g_scene_class);
+  if (!scene) return nullptr;
+  mono_runtime_object_init(scene);
+  set_bool(g_scene_class, scene, "Focusable", false); /* never take the focus from the home screen */
+  void *args[1] = {scene};
+  MonoObject *exception = nullptr;
+  mono_runtime_invoke(add, container, args, &exception);
+  if (exception) { logf("layer %s: AddScene -> %s", name, class_name(exception)); return nullptr; }
+  return scene;
+}
+
+MonoObject *scene_root(uint32_t handle) {
+  MonoObject *scene = target_of(handle);
+  return scene ? invoke(getter(g_scene_class, "RootWidget"), scene, nullptr) : nullptr;
+}
+
+void screen_size(MonoObject *root, float *w, float *h) {
+  *w = root ? get_float(root, "Width") : 0;
+  *h = root ? get_float(root, "Height") : 0;
+  if (*w > 1.0f && *h > 1.0f) return;
+  MonoObject *game = scene_root(g_handle_game); /* a fresh scene may not know its size yet */
+  *w = game ? get_float(game, "Width") : 0;
+  *h = game ? get_float(game, "Height") : 0;
+  if (*w <= 1.0f || *h <= 1.0f) { *w = 1920; *h = 1080; }
+}
+
+void load_saved_layer() {
+  g_saved_layer_tried = true;
+  const int fd = open(g_layer_path, O_RDONLY);
+  if (fd < 0) return;
+  char name[48];
+  const ssize_t n = read(fd, name, sizeof(name) - 1);
+  close(fd);
+  if (n <= 0) return;
+  name[n] = '\0';
+  name[strcspn(name, "\r\n")] = '\0';
+  MonoObject *scene = open_layer(name);
+  if (scene) g_handle_home = mono_gchandle_new(scene, 1);
+  logf("home layer: saved \"%s\" %s", name, scene ? "is there" : "was not found, the next combo looks for a new one");
+}
+
+void forget_layer() {
+  unlink(g_layer_path);
+  g_handle_home = 0; /* follow_scene moves everything back to the game layer */
+  logf("home layer: forgotten on request");
+}
+
+void remove_search_box() {
+  MonoObject *box = target_of(g_search_box);
+  if (box) invoke(g_remove_from_parent, box, nullptr);
+  drop_handle(g_search_box);
+}
+
+void search_text(MonoObject *box, int index, const char *text, float x, float y, float w, float font, const uint8_t *rgb) {
+  char name[32];
+  nm_elem e;
+  memset(&e, 0, sizeof(e));
+  snprintf(name, sizeof(name), "id_gxs_%d", index);
+  MonoObject *cell = make_panel(box, name, x, y, w, font * 1.6f, nullptr);
+  if (!cell) return;
+  e.w = w; e.font = font;
+  memcpy(e.rgba, rgb, 3); e.rgba[3] = 255;
+  snprintf(e.text, sizeof(e.text), "%s", text);
+  snprintf(name, sizeof(name), "id_gxs_t%d", index);
+  make_label(cell, name, e);
+}
+
+/* Shows the question on candidate g_search_index; skips the ones that cannot be opened. */
+bool show_search_box() {
+  while (g_search_index < g_search_count) {
+    const char *name = kLayerNames[g_search_list[g_search_index]];
+    MonoObject *scene = open_layer(name);
+    const uint32_t handle = scene ? mono_gchandle_new(scene, 1) : 0;
+    MonoObject *root = scene_root(handle);
+    if (!root) { logf("home layer: %s cannot be used", name); ++g_search_index; continue; }
+    g_search_previous = g_search_scene;
+    g_search_scene = handle;
+    g_search_previous_index = g_search_shown_index;
+    g_search_shown_index = g_search_index;
+    g_search_frames = 0;
+
+    float W, H;
+    screen_size(root, &W, &H);
+    const float k = H / 1080.0f, w = 860 * k, h = 230 * k;
+    static const uint8_t ink[4] = {8, 14, 24, 245}, white[3] = {255, 255, 255}, grey[3] = {170, 182, 198};
+    const uint8_t accent[4] = {g_want.theme[0], g_want.theme[1], g_want.theme[2], 255};
+    MonoObject *box = make_panel(root, "id_gxs_box", (W - w) / 2, (H - h) / 2, w, h, ink);
+    if (!box) { ++g_search_index; continue; }
+    g_search_box = mono_gchandle_new(box, 0);
+    make_panel(box, "id_gxs_line", 0, 0, w, 5 * k, accent);
+    char text[96];
+    search_text(box, 0, "Galaxy menu: one-time setup", 36 * k, 28 * k, w - 72 * k, 22 * k, accent);
+    search_text(box, 1, "Can you see this box? Press Cross", 36 * k, 80 * k, w - 72 * k, 36 * k, white);
+    snprintf(text, sizeof(text), "Test %d of %d.  Circle: cancel", g_search_index + 1, g_search_count);
+    search_text(box, 2, text, 36 * k, 166 * k, w - 72 * k, 20 * k, grey);
+    logf("home layer: test %d of %d on %s (%s) %.0fx%.0f", g_search_index + 1, g_search_count, name, class_name(scene), W, H);
+    return true;
+  }
+  return false;
+}
+
+void start_search() {
+  g_search_count = 0;
+  for (int i = 0; i < kLayerCount; ++i) {
+    MonoObject *container = find_container(kLayerNames[i]);
+    if (container) g_search_list[g_search_count++] = i;
+  }
+  logf("home layer: %d of %d candidates exist", g_search_count, kLayerCount);
+  g_search_index = 0;
+  g_search_scene = g_search_previous = 0;
+  g_search_answer = 0;
+  g_searching = show_search_box();
+  if (!g_searching) g_toolbox_req = true; /* nothing to draw on: at least open the Toolbox page */
+}
+
+void finish_search(int index, uint32_t scene) {
+  remove_search_box();
+  g_searching = false;
+  g_search_answer = 0;
+  if (!scene) return;
+  const char *name = kLayerNames[g_search_list[index]];
+  g_handle_home = scene;
+  const int fd = open(g_layer_path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+  if (fd >= 0) { (void)!write(fd, name, strlen(name)); close(fd); }
+  logf("home layer: %s it is", name);
+  if (!g_want.visible) push_key(NC_KEY_COMBO); /* carry on with what the combo was for */
+}
+
+void tick_home() {
+  if (!g_saved_layer_tried) load_saved_layer();
+  if (g_seen_home_search != g_want.home_search && g_want.sequence) {
+    if (g_seen_home_search >= 0) {
+      forget_layer();
+      if (g_home_front) g_combo_home = true; /* asked for on the home screen: start right away */
+    }
+    g_seen_home_search = g_want.home_search;
+  }
+  if (g_combo_home) {
+    g_combo_home = false;
+    if (g_handle_home) push_key(NC_KEY_COMBO);
+    else if (!g_searching) start_search();
+  }
+  if (!g_searching) return;
+  if (g_search_answer > 0) {
+    /* A press right after a change was meant for the box before. */
+    const bool late = g_search_frames < 30 && g_search_previous != 0;
+    finish_search(late ? g_search_previous_index : g_search_index, late ? g_search_previous : g_search_scene);
+    return;
+  }
+  if (g_search_answer < 0 || !g_home_front) { finish_search(0, 0); return; }
+  if (++g_search_frames < kSearchFrames) return;
+  remove_search_box();
+  ++g_search_index;
+  if (!show_search_box()) {
+    logf("home layer: none of the candidates was confirmed");
+    finish_search(0, 0);
+    g_toolbox_req = true;
+  }
+}
+
+/* ---- keeping the controller away from the home screen while the menu is open ----
+ *
+ * The system UI reads the controller through GamePad.GetData, which OnionHEN
+ * already detours; this chains onto that. The menu itself reads the pad directly. */
+
+struct GamePadData {
+  bool skip;
+  uint32_t buttons, previous, down, up;
+  float left_x, left_y, right_x, right_y;
+};
+GamePadData (*g_prev_get_data)(int);
+volatile bool g_input_hooked;
+
+GamePadData get_data_hook(int device) {
+  GamePadData data = g_prev_get_data(device);
+  if (g_block_input) {
+    data.buttons = data.previous = data.down = data.up = 0;
+    data.left_x = data.left_y = data.right_x = data.right_y = 0;
+  }
+  return data;
+}
+
+void update_input_block() {
+  /* A plugin that stopped answering must not leave the home screen without a controller. */
+  if (g_waiting_answer) {
+    if (g_want.sequence != g_sent_sequence) { g_waiting_answer = g_plugin_silent = false; }
+    else if (++g_sent_frames == 600) { g_plugin_silent = true; logf("plugin: no answer for 10 s, hiding the menu"); }
+  }
+  const bool menu = g_want.visible && g_want.home_mode == NM_HOME_WINDOW && g_handle_home && !g_plugin_silent;
+  const bool wanted = g_home_front && g_pad >= 0 && (g_searching || menu);
+  if (g_block_input && !wanted && !g_wait_release && g_release_frames == 0) g_wait_release = true;
+  if (wanted) { g_wait_release = false; g_release_frames = 0; }
+  if (!wanted && !g_wait_release) g_release_frames = 0;
+  g_block_input = wanted || g_wait_release;
+}
+
+/* Second lock: ask the home screen's own layer to ignore input. The calls are counted by
+ * the system UI, so every suspend must get exactly one resume. */
+uint32_t g_locked_scene;
+
+void lock_home(bool lock) {
+  if (lock == (g_locked_scene != 0)) return;
+  static int logs;
+  if (lock) {
+    void *args[1] = {mono_string_new(g_domain, "TopMenu")};
+    MonoObject *scene = invoke(g_find_scene, nullptr, args);
+    MonoMethod *suspend = mono_class_get_method_from_name(g_scene_class, "SuspendInputEvents", 0);
+    MonoMethod *resume = mono_class_get_method_from_name(g_scene_class, "ResumeInputEvents", 0);
+    static bool unusable;
+    if (unusable) return;
+    MonoObject *exception = nullptr;
+    if (scene && suspend && resume) mono_runtime_invoke(suspend, scene, nullptr, &exception);
+    unusable = !scene || !suspend || !resume || exception;
+    if (!unusable) g_locked_scene = mono_gchandle_new(scene, 0);
+    if (logs < 20) {
+      ++logs;
+      logf("input: home screen %s (scene=%d suspend=%d resume=%d), pad hook %s", unusable ? "cannot be locked" : "locked",
+           scene != nullptr, suspend != nullptr, resume != nullptr, g_input_hooked ? "active" : "missing");
+    }
+    return;
+  }
+  MonoObject *scene = target_of(g_locked_scene);
+  if (scene) invoke(mono_class_get_method_from_name(g_scene_class, "ResumeInputEvents", 0), scene, nullptr);
+  drop_handle(g_locked_scene);
+  if (logs < 20) { ++logs; logf("input: home screen unlocked"); }
 }
 
 /* ---- home screen: open the plugin's page in the Toolbox (Settings) ---- */
@@ -845,10 +1187,12 @@ void tick() {
   if (g_retiring) {
     /* Take everything down a little per frame, then go quiet for good. */
     MonoObject *root = root_widget();
-    if (root) {
-      for (int i = 0; i < kPerFrame && g_built > 0; ++i) remove_widget(root, --g_built);
-      if (g_built > 0 || !remove_panels(root, kPerFrame)) return;
-    }
+    g_block_input = false;
+    g_audio_stop = true;
+    lock_home(false);
+    remove_window();
+    remove_search_box();
+    if (root && !remove_panels(root, kPerFrame)) return;
     g_retired = true;
     logf("retire: done, this renderer is idle now");
     return;
@@ -864,8 +1208,17 @@ void tick() {
     nm_screen_v1 screen;
     if (read_screen(&screen) && screen.sequence != g_want.sequence) {
       g_want = screen;
+      g_audio_port = static_cast<int>(screen.audio_port);
       g_dirty = true;
-      if (g_built > 0 && key_of(screen) != g_key) g_relayout = true; /* theme / size / opacity changed */
+      if (g_built > 0 && screen.visible && key_of(screen) != g_key) {
+        g_relayout = true; /* theme / size / opacity / artwork changed */
+        static int logs;
+        if (logs < 20) {
+          ++logs;
+          logf("window: look changed (artwork %08x -> %08x, size %d%%, opacity %d%%), building it again", g_key.skin, screen.skin,
+               screen.scale_pct, screen.opacity_pct);
+        }
+      }
     }
   }
   /* The effects change rarely. */
@@ -876,16 +1229,31 @@ void tick() {
       g_rebuild = true;
     }
   }
+  /* The equalizer moves on its own while music plays. */
+  if (g_built == NM_EL_COUNT && g_frame % 4 == 0) {
+    nm_live_v1 live;
+    if (read_live(&live) && memcmp(&live, &g_live, sizeof(live)) != 0) {
+      g_live = live;
+      if (!g_dirty) {
+        build_view();
+        for (int i = 0; i < NM_EQ_BANDS; ++i) update_element(NM_EL_EQ + i);
+      }
+    }
+  }
   /* A user may log in after boot; retry the pad a few times per second. */
   if (g_pad >= 0 || g_frame % 20 == 0) poll_pad();
+  tick_home();
+  update_input_block();
+  lock_home(g_block_input);
   flush_input();
+  watch_window(g_frame);
   if (follow_scene()) return;
 
   const bool effects_busy = g_rebuild || g_plan_done < g_plan_size;
-  /* On the home screen the window is only drawn in "Window" mode. */
-  const bool want_window = g_want.visible != 0 && !(g_home_front && g_want.home_mode != NM_HOME_WINDOW);
+  /* On the home screen the window needs its own layer. */
+  const bool want_window = g_want.visible != 0 && !g_plugin_silent && window_reachable();
   if (!want_window && g_built == 0 && !effects_busy) return;
-  if (want_window && g_built == kWidgetCount && !g_dirty && !g_relayout && !effects_busy) return;
+  if (want_window && g_built == NM_EL_COUNT && !g_dirty && !g_relayout && !effects_busy) return;
 
   MonoObject *root = root_widget();
   if (!root) return;
@@ -893,9 +1261,9 @@ void tick() {
   /* Effects first: they must sit below the window, so the window is rebuilt after them. */
   if (effects_busy) {
     if (g_rebuild) {
-      if (!remove_panels(root, kPerFrame * 4)) return; /* keep clearing next frame */
-      const float W = get_float(root, "Width"), H = get_float(root, "Height");
-      if (W <= 1.0f || H <= 1.0f) return;
+      if (!remove_panels(root, 80)) return; /* keep clearing next frame */
+      float W, H;
+      screen_size(root, &W, &H);
       make_plan(W, H);
       g_rebuild = false;
       if (g_plan_logs < 20) {
@@ -903,49 +1271,57 @@ void tick() {
         logf("effects: %d panels on %.0fx%.0f (enabled=%d)", g_plan_size, W, H, g_state.enabled);
       }
     }
-    /* Panels added now would land above the window: take the window down first. */
-    if (g_built > 0 && g_plan_done < g_plan_size) g_relayout = true;
-    if (!g_relayout) {
-      for (int i = 0; i < kPerFrame && g_plan_done < g_plan_size; ++i) {
+    if (g_plan_done < g_plan_size) {
+      remove_window(); /* panels added now would land above it */
+      for (int i = 0; i < 32 && g_plan_done < g_plan_size; ++i) {
         const Rect &r = g_plan[g_plan_done++];
         add_panel(root, r.x, r.y, r.w, r.h, r.rgba);
       }
       if (g_plan_done < g_plan_size) return;
-      if (g_built > 0) g_relayout = true; /* all in: put the window back on top */
     }
   }
 
-  if (g_relayout || !want_window) {
-    for (int i = 0; i < kPerFrame && g_built > 0; ++i) remove_widget(root, --g_built);
-    if (g_built > 0) return;
-    forget_shown();
-    g_relayout = false;
-    g_dirty = true;
+  if (!want_window) { remove_window(); g_relayout = false; return; }
+  if (g_relayout) {
+    /* Get the new artwork first and keep the old window up until it is there. */
+    if (prepare_art(g_want.skin)) {
+      remove_window();
+      g_relayout = false;
+    }
   }
-  if (!want_window) return;
-  /* While effects are still being drawn the window waits, so it ends up on top. */
-  if (g_rebuild || g_plan_done < g_plan_size) return;
 
-  if (g_built < kWidgetCount) {
+  if (g_built < NM_EL_COUNT) {
     if (g_built == 0) {
-      const float W = get_float(root, "Width"), H = get_float(root, "Height");
-      if (W <= 1.0f || H <= 1.0f) return;
+      /* Still being drawn: open with the plain look, the artwork follows by itself. */
+      if (g_want.skin != 0 && !prepare_art(g_want.skin)) return;
+      g_with_art = g_image_load && !g_art_failed && g_want.skin != 0 && g_want.skin == g_art_ready;
+      screen_size(root, &g_width, &g_height);
       g_key = key_of(g_want);
-      make_layout(W, H, g_want);
-      forget_shown();
-      logf("window: %d widgets on %.0fx%.0f size=%d%% opacity=%d%%", kWidgetCount, W, H, g_want.scale_pct,
-           g_want.opacity_pct);
+      MonoObject *holder = make_panel(root, "id_gxm_window", 0, kOffScreen, g_width, g_height, nullptr);
+      if (!holder) return;
+      g_holder = mono_gchandle_new(holder, 0);
+      build_view();
+      static int logs;
+      if (logs < 20) {
+        ++logs;
+        logf("window: %d widgets on %.0fx%.0f size=%d%% opacity=%d%% artwork=%s", NM_EL_COUNT, g_width, g_height,
+             g_want.scale_pct, g_want.opacity_pct, g_with_art ? g_art_dir : "none");
+      }
     }
-    for (int i = 0; i < kPerFrame && g_built < kWidgetCount; ++i, ++g_built) {
-      if (g_built < kPanelCount) add_window_panel(root, g_built);
-      else add_label(root, g_built - kPanelCount);
-    }
-    if (g_built < kWidgetCount) return;
+    MonoObject *holder = target_of(g_holder);
+    if (!holder) { remove_window(); return; }
+    for (int i = 0; i < kPerFrame && g_built < NM_EL_COUNT; ++i) create_element(holder, g_built++);
+    if (g_built < NM_EL_COUNT) return;
     g_dirty = true;
   }
   if (g_dirty) {
     g_dirty = false;
-    apply_screen(root);
+    apply_screen();
+    if (!g_window_shown) {
+      /* Put together out of sight, so it appears in one piece. */
+      if (MonoObject *holder = target_of(g_holder)) set_float(g_panel_class, holder, "Y", 0.0f);
+      g_window_shown = true;
+    }
   }
 }
 
@@ -981,6 +1357,21 @@ bool resolve_symbols(pid_t pid) {
               sym(user, "sceUserServiceGetInitialUser", sceUserServiceGetInitialUser); }
   if (pad) { sym(pad, "scePadGetHandle", scePadGetHandle); sym(pad, "scePadOpen", scePadOpen);
              sym(pad, "scePadReadState", scePadReadState); }
+  static const char *const kernels[] = {"libkernel_sys.sprx", "libkernel_web.sprx", "libkernel.sprx"};
+  for (const char *name : kernels) {
+    const int kernel = scePthreadSetprio ? 0 : get_module_handle(pid, name);
+    if (kernel && sym(kernel, "scePthreadSetprio", scePthreadSetprio)) sym(kernel, "scePthreadSelf", scePthreadSelf);
+  }
+  const int audio = get_module_handle(pid, "libSceAudioOut.sprx");
+  if (audio) {
+    sym(audio, "sceAudioOutInit", sceAudioOutInit);
+    sym(audio, "sceAudioOutOpen", sceAudioOutOpen);
+    sym(audio, "sceAudioOutOutput", sceAudioOutOutput);
+    sym(audio, "sceAudioOutClose", sceAudioOutClose);
+  }
+  logf("init: sound module=%d open=%p output=%p", audio, reinterpret_cast<void *>(sceAudioOutOpen),
+       reinterpret_cast<void *>(sceAudioOutOutput));
+  sym(mono, "mono_gchandle_free", mono_gchandle_free);
   sym(mono, "mono_class_get_methods", mono_class_get_methods);
   sym(mono, "mono_method_get_name", mono_method_get_name);
   sym(mono, "mono_class_get_properties", mono_class_get_properties);
@@ -1087,6 +1478,9 @@ bool resolve_ui(bool quiet) {
 
   g_widget_class = mono_class_from_name(pui, "Sce.PlayStation.PUI.UI2", "Widget");
   g_panel_class = mono_class_from_name(pui, "Sce.PlayStation.PUI.UI2", "Panel");
+  g_image_class = mono_class_from_name(pui, "Sce.PlayStation.PUI.UI2", "ImageBox");
+  g_image_load = g_image_class ? mono_class_get_method_from_name(g_image_class, "LoadAsync", 1) : nullptr;
+  if (!g_image_load && !quiet) logf("init: no ImageBox.LoadAsync(uri), the menu uses plain panels");
   g_label_class = mono_class_from_name(pui, "Sce.PlayStation.PUI.UI2", "Label");
   g_font_class = mono_class_from_name(pui, "Sce.PlayStation.PUI.UI2", "UIFont");
   g_scene_class = mono_class_from_name(pui, "Sce.PlayStation.PUI.UI2", "Scene");
@@ -1114,6 +1508,8 @@ bool resolve_ui(bool quiet) {
 
   MonoClass *layers = mono_class_from_name(app, "Sce.Vsh.ShellUI.AppSystem", "LayerManager");
   MonoMethod *find = layers ? mono_class_get_method_from_name(layers, "FindContainerSceneByPath", 1) : nullptr;
+  g_layers = layers;
+  g_find_scene = find;
   void *args[1] = {mono_string_new(g_domain, "Game")};
   /* A "scene.txt" next to screen.bin may name another container scene (one word, e.g. Game). */
   {
@@ -1140,15 +1536,12 @@ bool resolve_ui(bool quiet) {
   if (!quiet) logf("init: drawing on scene \"%s\"", g_scene_path);
   g_game_handle = g_handle_game = mono_gchandle_new(game, 1);
   g_scene_active = g_scene_want = 0;
-  /* The game layer is only on screen while a game is in front. On the home screen use the
-   * root container, and let IsGameLayerFullScreenFocused tell the two apart. */
+  /* The game layer is only on screen while a game is in front;
+   * IsGameLayerFullScreenFocused tells when to use the home screen layer instead. */
   g_scene_fixed = strcmp(g_scene_path, "Game") != 0;
   if (!g_scene_fixed) {
-    MonoMethod *find_root = layers ? mono_class_get_method_from_name(layers, "FindRootContainerScene", 0) : nullptr;
     g_is_game_focus = layers ? mono_class_get_method_from_name(layers, "IsGameLayerFullScreenFocused", 0) : nullptr;
-    MonoObject *root = invoke(find_root, nullptr, nullptr);
-    if (root) g_handle_home = mono_gchandle_new(root, 1);
-    if (!quiet) logf("init: root container=%p game-focus check=%p", root, g_is_game_focus);
+    if (!quiet) logf("init: game-focus check=%p", g_is_game_focus);
   }
 
   MonoClass *application = mono_class_from_name(pui, "Sce.PlayStation.PUI", "Application");
@@ -1165,11 +1558,9 @@ struct alignas(16) Block16 { uint64_t low, high; };
  * the old one as our "original". Refuse anything that does not look like it.
  * Other modules that chain the same way (ScreenFX) stack up cleanly.
  */
-bool chain_update_hook(MonoImage *pui, bool quiet) {
-  MonoClass *application = mono_class_from_name(pui, "Sce.PlayStation.PUI", "Application");
-  MonoMethod *update = mono_class_get_method_from_name(application, "Update", 0);
-  const uint64_t address = mono_compile_method(update);
-  if (!address || (address & 15) != 0) { if (!quiet) logf("hook: bad Update address %#lx", address); return false; }
+bool chain_hook(const char *label, MonoMethod *method, uint64_t mine, uint64_t *original, bool quiet) {
+  const uint64_t address = method ? mono_compile_method(method) : 0;
+  if (!address || (address & 15) != 0) { if (!quiet) logf("hook: bad %s address %#lx", label, address); return false; }
 
   constexpr uint64_t kPage = 0x4000;
   if (kernel_mprotect(getpid(), address & ~(kPage - 1), kPage, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
@@ -1183,18 +1574,17 @@ bool chain_update_hook(MonoImage *pui, bool quiet) {
   static const uint8_t kJump[6] = {0xff, 0x25, 0, 0, 0, 0};
   if (memcmp(current, kJump, sizeof(kJump)) != 0) {
     if (!quiet) {
-      logf("hook: Update is not detoured by OnionHEN yet (%02x %02x %02x %02x %02x %02x)", current[0],
+      logf("hook: %s is not detoured by OnionHEN yet (%02x %02x %02x %02x %02x %02x)", label, current[0],
            current[1], current[2], current[3], current[4], current[5]);
     }
     return false;
   }
   uint64_t previous;
   memcpy(&previous, current + 6, sizeof(previous));
-  g_prev_update = reinterpret_cast<void (*)(MonoObject *)>(previous);
+  *original = previous; /* must be in place before the first call arrives */
 
   uint8_t wanted[16];
   memcpy(wanted, current, sizeof(wanted));
-  const uint64_t mine = reinterpret_cast<uint64_t>(&update_hook);
   memcpy(wanted + 6, &mine, sizeof(mine));
 
   Block16 expected, desired;
@@ -1205,9 +1595,56 @@ bool chain_update_hook(MonoImage *pui, bool quiet) {
                    : "=q"(exchanged), "+m"(*target), "+a"(expected.low), "+d"(expected.high)
                    : "b"(desired.low), "c"(desired.high)
                    : "cc", "memory");
-  logf("hook: Update=%#lx previous=%#lx mine=%#lx %s", address, previous, mine,
+  logf("hook: %s=%#lx previous=%#lx mine=%#lx %s", label, address, previous, mine,
        exchanged ? "chained" : "changed under us, not installed");
   return exchanged != 0;
+}
+
+bool chain_update_hook(MonoImage *pui, bool quiet) {
+  MonoClass *application = mono_class_from_name(pui, "Sce.PlayStation.PUI", "Application");
+  return chain_hook("Update", application ? mono_class_get_method_from_name(application, "Update", 0) : nullptr,
+                    reinterpret_cast<uint64_t>(&update_hook), reinterpret_cast<uint64_t *>(&g_prev_update), quiet);
+}
+
+/* Without this one the menu still works, but the home screen moves along underneath. */
+bool chain_input_hook(bool quiet) {
+  MonoImage *core = open_image("Sce.PlayStation.Core.dll");
+  MonoClass *pad = core ? mono_class_from_name(core, "Sce.PlayStation.Core.Input", "GamePad") : nullptr;
+  if (!pad) { if (!quiet) logf("hook: GamePad class not found"); return false; }
+  return chain_hook("GamePad.GetData", mono_class_get_method_from_name(pad, "GetData", 1),
+                   reinterpret_cast<uint64_t>(&get_data_hook), reinterpret_cast<uint64_t *>(&g_prev_get_data), quiet);
+}
+
+/* ---- sound: plays what the plugin decodes (nm_audio.h says why it happens here) ---- */
+
+int open_audio() {
+  if (!sceAudioOutOpen || !sceAudioOutOutput || !sceAudioOutClose) return -1;
+  const int init = sceAudioOutInit ? sceAudioOutInit() : 0; /* the system UI has usually done this already */
+  /* system user, main port, 48 kHz, 16 bit stereo */
+  const int handle = sceAudioOutOpen(0xFF, 0, 0, NM_AUDIO_BLOCK, NM_AUDIO_RATE, 1);
+  logf("sound: init=0x%x open=0x%x", init, handle);
+  return handle;
+}
+
+[[noreturn]] void sound_loop() {
+  const nm_player_calls calls = {open_audio, sceAudioOutOutput, sceAudioOutClose};
+  int logs = 0;
+  /* This thread mostly sleeps, but when the console wants the next block it must not wait
+   * behind the system UI's other work. Lower is more urgent; 700 is the default. */
+  if (scePthreadSetprio && scePthreadSelf) logf("sound: priority -> 0x%x", scePthreadSetprio(scePthreadSelf(), 300));
+  else logf("sound: priority stays as it is");
+  for (;;) {
+    if (g_audio_stop) sleep(0x100000);
+    if (g_audio_port == 0) { usleep(100 * 1000); continue; }
+    nm_player_stats stats;
+    if (nm_player_run(g_audio_port, &calls, &g_audio_stop, &stats) != 0) { usleep(200 * 1000); continue; }
+    if (logs < 60) {
+      ++logs;
+      logf("sound: done, %u blocks (%u with sound), %u gaps, %u late, slowest %u ms, lowest queue %u, %u errors (last 0x%x)",
+           stats.blocks, stats.loud, stats.gaps, stats.late, stats.slowest, stats.lowest, stats.errors, stats.last_error);
+    }
+    if (stats.opened < 0) sleep(1);
+  }
 }
 
 } // namespace
@@ -1260,13 +1697,19 @@ int main() {
     else sleep(1);
   }
   ok = ok && hooked;
+  /* Tells the plugin this ShellUI instance already has a renderer. The marker lives on
+   * tmpfs next to OnionHEN's own, so it cannot survive a reboot.
+   * OnionHEN may place its own controller hook a little later than the frame hook. */
+  if (ok) onion_ready_signal_pid(NM_READY_NAME, pid);
+  for (int attempt = 1; ok && attempt <= 60 && !g_input_hooked; ++attempt) {
+    g_input_hooked = chain_input_hook(attempt != 1 && attempt != 60);
+    if (!g_input_hooked) sleep(1);
+  }
   if (old_authid) set_proc_authid(pid, old_authid);
 
-  /* Tells the plugin this ShellUI instance already has a renderer. The marker
-   * lives on tmpfs next to OnionHEN's own, so it cannot survive a reboot. */
-  if (ok) onion_ready_signal_pid(NM_READY_NAME, pid);
   logf("init: %s", ok ? "ready" : "FAILED - nothing was hooked");
 
-  /* Returning would run the payload's exit path inside ShellUI. */
+  /* Returning would run the payload's exit path inside ShellUI; this thread plays the music instead. */
+  if (ok) sound_loop();
   for (;;) sleep(0x100000);
 }

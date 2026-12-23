@@ -14,14 +14,15 @@ const nm_theme nm_themes[NM_THEME_COUNT] = {
 void nm_settings_defaults(nm_settings *s) {
     memset(s, 0, sizeof(*s));
     nc_settings_defaults(&s->nc);
-    s->theme = 1;
+    s->theme = 5;
     s->scale = 100;
-    s->opacity = 95;
+    s->opacity = 90;
     s->hide_mac = 1;
     s->volume = 60;
     s->repeat = NM_REPEAT_ALL;
     s->last_tab = 0;
-    s->home_mode = NM_HOME_TOOLBOX;
+    s->home_mode = NM_HOME_WINDOW;
+    s->version = NM_SETTINGS_VERSION;
 }
 
 void nm_settings_clamp(nm_settings *s) {
@@ -43,7 +44,7 @@ static const struct { const char *key; size_t offset; } k_fields[] = {
 #define NC(name) {#name, offsetof(nm_settings, nc) + offsetof(nc_settings, name)}
 #define NM(name) {#name, offsetof(nm_settings, name)}
     NC(renderer), NC(combo), NC(pause), NC(freeze_ms), NC(skip_slow),
-    NM(theme), NM(scale), NM(opacity), NM(hide_mac), NM(volume), NM(repeat), NM(last_tab), NM(home_mode),
+    NM(theme), NM(scale), NM(opacity), NM(hide_mac), NM(volume), NM(repeat), NM(last_tab), NM(home_mode), NM(version),
 #undef NC
 #undef NM
 };
@@ -53,6 +54,7 @@ int nm_settings_load(const char *path, nm_settings *s) {
     FILE *f = fopen(path, "r");
     if (!f) return -1;
     char line[128];
+    s->version = 1; /* files from before 0.20 have no version line */
     while (fgets(line, sizeof(line), f)) {
         char *eq = strchr(line, '=');
         if (!eq || line[0] == '#' || line[0] == ';' || line[0] == '[') continue;
@@ -65,6 +67,15 @@ int nm_settings_load(const char *path, nm_settings *s) {
         }
     }
     fclose(f);
+    if (s->version < 2) {
+        /* 0.20: the menu works on the home screen and has a new look. Move the old
+         * defaults along, keep anything the user picked. */
+        if (s->home_mode == NM_HOME_TOOLBOX) s->home_mode = NM_HOME_WINDOW;
+        if (s->theme == 1) s->theme = 5;
+        if (s->opacity == 95) s->opacity = 90;
+    }
+    if (s->version < 3 && s->last_tab >= 4) ++s->last_tab; /* 0.30: ELF Loader was put in after Music */
+    s->version = NM_SETTINGS_VERSION;
     nm_settings_clamp(s);
     return 0;
 }

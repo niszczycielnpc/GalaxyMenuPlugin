@@ -9,9 +9,14 @@
 /* Shared with the ShellUI renderer module (renderer/renderer.cpp). */
 #define NM_SHARED_DIR "/data/OnionHEN/galaxymenu"
 #define NM_SCREEN_PATH NM_SHARED_DIR "/screen.bin"
+#define NM_LIVE_PATH NM_SHARED_DIR "/live.bin"
+#define NM_SKIN_DIR NM_SHARED_DIR "/skin" /* menu artwork, drawn by the plugin */
 #define NM_INPUT_PATH NM_SHARED_DIR "/input.bin"
 #define NM_RENDERER_LOG_PATH NM_SHARED_DIR "/renderer.log"
 #define NM_FX_SETTINGS_PATH NM_SHARED_DIR "/effects.ini"
+
+/* ELF Loader tab: files on the console go here. */
+#define NM_ELF_DIR NM_SHARED_DIR "/elf"
 
 /* MP3 files go here (copy them over FTP). */
 #define NM_MUSIC_DIR "/data/OnionHEN/music"

@@ -22,6 +22,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <time.h>
+#include <ucontext.h>
 #include <unistd.h>
 
 #include "fx_settings.h"
@@ -32,7 +33,9 @@
 #include "nm_inject.h"
 #include "nm_music.h"
 #include "nm_proto.h"
+#include "nm_session.h"
 #include "nm_settings.h"
+#include "nm_skin.h"
 #include "plugin_config.h"
 
 #define CONNECT_ATTEMPTS 480
@@ -40,6 +43,7 @@
 #define LOOP_US (16 * 1000)
 #define UI_POLL_TICKS 6       /* Toolbox events every ~100 ms */
 #define INJECT_POLL_TICKS 125 /* every ~2 s */
+#define LIVE_TICKS 5          /* equalizer bars, ~12 times a second */
 
 extern const onion_plugin_descriptor_v1 onion_plugin_descriptor;
 
@@ -51,21 +55,21 @@ typedef struct NotifyRequest {
 int sceKernelSendNotificationRequest(int device, NotifyRequest *request, size_t size, int unused);
 
 typedef struct plugin_app {
-    onion_transport transport;
-    onion_socket_transport socket;
+    nm_session session;
     onion_client client;
     onion_host_services_v1 services;
     onion_ui_document *document;
     onion_ui_handle ui_handle;
     nm_settings settings;
     fx_settings fx;
-    int transport_connected;
     int client_initialized;
     nm_screen_v1 screen;
     uint32_t input_session;
     uint32_t input_count;
     int input_synced;
     int hint_shown;
+    uint32_t skin; /* artwork set the files in NM_SKIN_DIR belong to */
+    int live_playing;
 } plugin_app;
 
 static nc_app g_nitro;
@@ -133,9 +137,109 @@ static int publish_screen(plugin_app *app) {
     return rename(NM_SCREEN_PATH ".tmp", NM_SCREEN_PATH);
 }
 
+/* ---- crash notes: say in the log where it happened, instead of just vanishing ---- */
+
+static const char *volatile g_step = "start";
+static volatile int g_step_number;
+
+static void step(const char *name) {
+    g_step = name;
+    g_step_number = 0;
+}
+
+static void on_crash(int signal_number, siginfo_t *info, void *context) {
+    static const char hex[] = "0123456789abcdef";
+    extern unsigned char __image_start[];
+    const ucontext_t *uc = context;
+    const uint64_t values[2] = {uc ? (uint64_t)uc->uc_mcontext.mc_rip - (uint64_t)__image_start : 0,
+                                info ? (uint64_t)info->si_addr : 0};
+    char line[200] = "[" PLUGIN_ID "] CRASH signal ";
+    size_t n = strlen(line);
+    line[n++] = (char)('0' + signal_number / 10 % 10);
+    line[n++] = (char)('0' + signal_number % 10);
+    for (int v = 0; v < 2; ++v) {
+        for (const char *t = v ? " address 0x" : " code +0x"; *t;) line[n++] = *t++;
+        for (int shift = 60; shift >= 0; shift -= 4) line[n++] = hex[values[v] >> shift & 15];
+    }
+    for (const char *t = " during: "; *t;) line[n++] = *t++;
+    for (const char *t = g_step; *t && n < 180;) line[n++] = *t++;
+    line[n++] = ' ';
+    line[n++] = (char)('0' + g_step_number / 10 % 10);
+    line[n++] = (char)('0' + g_step_number % 10);
+    line[n++] = '\n';
+    const int fd = open(PLUGIN_LOG_PATH, O_WRONLY | O_CREAT | O_APPEND, 0666);
+    if (fd >= 0) { (void)!write(fd, line, n); close(fd); }
+    signal(signal_number, SIG_DFL);
+    (void)kill(getpid(), signal_number);
+}
+
+static void watch_for_crashes(void) {
+    static const int signals[] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT};
+    struct sigaction action;
+    memset(&action, 0, sizeof(action));
+    action.sa_sigaction = on_crash;
+    action.sa_flags = SA_SIGINFO;
+    for (size_t i = 0; i < sizeof(signals) / sizeof(signals[0]); ++i) (void)sigaction(signals[i], &action, NULL);
+}
+
+/* ---- artwork: drawn one image per loop, only after the plugin is up ---- */
+
+static nm_skin_job g_skin_job;
+static uint32_t g_skin_wanted; /* set being drawn or in use */
+static int g_skin_state = NM_SKIN_DONE;
+static uint64_t g_skin_started;
+
+static void skin_result(plugin_app *app) {
+    if (g_skin_state == NM_SKIN_MORE) return;
+    app->skin = g_skin_state == NM_SKIN_DONE ? g_skin_wanted : NM_SKIN_NONE;
+    if (g_skin_state == NM_SKIN_DONE) {
+        nc_platform_log("[%s] artwork: ready (%d drawn, %llu ms)\n", PLUGIN_ID, g_skin_job.next,
+                        (unsigned long long)(nc_platform_now_ms() - g_skin_started));
+    } else {
+        nc_platform_log("[%s] artwork: %s, using the plain look. Pick another colour or opacity to try again.\n", PLUGIN_ID,
+                        g_skin_state == NM_SKIN_CRASHED ? "an earlier run stopped while drawing it"
+                                                        : "cannot draw or write it");
+    }
+    g_hub.dirty = 1; /* tell the renderer */
+}
+
+/* Call once per loop. Starts over when the colour or the opacity changed. */
+static void update_skin(plugin_app *app) {
+    const uint8_t *theme = nm_themes[app->settings.theme].rgb;
+    const uint32_t id = nm_skin_id(theme, app->settings.opacity);
+    if (id != g_skin_wanted) {
+        step("artwork check");
+        g_skin_wanted = id;
+        g_skin_started = nc_platform_now_ms();
+        app->skin = 0;
+        g_skin_state = nm_skin_begin(&g_skin_job, NM_SKIN_DIR, theme, app->settings.opacity);
+        if (g_skin_state == NM_SKIN_MORE) nc_platform_log("[%s] artwork: drawing\n", PLUGIN_ID);
+        g_hub.dirty = 1;
+        skin_result(app);
+    } else if (g_skin_state == NM_SKIN_MORE) {
+        step("artwork image");
+        g_step_number = g_skin_job.next;
+        g_skin_state = nm_skin_step(&g_skin_job);
+        skin_result(app);
+    }
+}
+
 static void render_and_publish(plugin_app *app) {
     nm_hub_render(&g_hub, &app->screen);
+    app->screen.skin = app->skin;
     if (publish_screen(app) != 0) nc_platform_log("[%s] cannot write %s\n", PLUGIN_ID, NM_SCREEN_PATH);
+}
+
+static void publish_live(plugin_app *app) {
+    nm_live_v1 live;
+    nm_hub_live(&g_hub, &live);
+    if (!live.playing && !app->live_playing) return;
+    app->live_playing = live.playing;
+    const int fd = open(NM_LIVE_PATH ".tmp", O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (fd < 0) return;
+    const ssize_t written = write(fd, &live, sizeof(live));
+    close(fd);
+    if (written == (ssize_t)sizeof(live)) (void)rename(NM_LIVE_PATH ".tmp", NM_LIVE_PATH);
 }
 
 static void poll_input(plugin_app *app) {
@@ -202,28 +306,18 @@ static void poll_renderer(plugin_app *app) {
     }
 }
 
-static onion_status connect_to_daemon(plugin_app *app) {
+static onion_status start_plugin(plugin_app *app) {
+    onion_status status = ONION_E_IO;
     for (int attempt = 1; attempt <= CONNECT_ATTEMPTS && running; ++attempt) {
-        if (onion_socket_transport_connect(&app->transport, &app->socket,
-                                           ONION_PLUGIN_IPC_SOCKET_PATH) == ONION_OK) {
-            app->transport_connected = 1;
-            return ONION_OK;
-        }
+        status = nm_session_open(&app->session, &app->client, ONION_PLUGIN_IPC_SOCKET_PATH, &onion_plugin_descriptor);
+        if (status == ONION_OK) break;
         if (attempt < CONNECT_ATTEMPTS) usleep(CONNECT_RETRY_US);
     }
-    return ONION_E_IO;
-}
-
-static onion_status start_plugin(plugin_app *app) {
-    onion_status status = connect_to_daemon(app);
-    if (status != ONION_OK) return status;
-
-    status = onion_client_init(&app->client, &app->transport);
     if (status != ONION_OK) return status;
     app->client_initialized = 1;
-
-    status = onion_client_open_session(&app->client, &onion_plugin_descriptor);
-    if (status == ONION_OK) status = onion_client_make_services(&app->client, &app->services);
+    nc_platform_log("[%s] signed in to OnionHEN (%s plugin protocol)\n", PLUGIN_ID,
+                    app->session.old_format ? "pre-1.0.0-beta2" : "1.0.0-beta2");
+    status = onion_client_make_services(&app->client, &app->services);
     if (status != ONION_OK) return status;
 
     status = nc_ui_create(&app->settings.nc, &app->document);
@@ -234,6 +328,7 @@ static onion_status start_plugin(plugin_app *app) {
 }
 
 static void stop_plugin(plugin_app *app) {
+    if (g_skin_state == NM_SKIN_MORE) nm_skin_cancel(&g_skin_job);
     /* Resume the game and take the window off the screen before anything else. */
     nm_hub_shutdown(&g_hub);
     nm_music_shutdown(&g_music);
@@ -245,16 +340,18 @@ static void stop_plugin(plugin_app *app) {
 
     if (app->ui_handle != 0) (void)onion_ui_unregister(&app->services, app->ui_handle);
     if (app->document) onion_ui_document_destroy(app->document);
-    if (app->client_initialized) onion_client_deinit(&app->client);
-    if (app->transport_connected) onion_socket_transport_deinit(&app->transport);
+    if (app->client_initialized) nm_session_close(&app->session, &app->client);
 }
 
 static int run_event_loop(plugin_app *app) {
     int inject_ticks = INJECT_POLL_TICKS; /* check right away on start */
-    int ui_ticks = 0;
+    int ui_ticks = 0, live_ticks = 0;
     while (running) {
+        step("menu");
         if (app->settings.nc.renderer) poll_input(app);
         nm_hub_tick(&g_hub);
+        update_skin(app);
+        step("window");
 
         if (g_hub.settings_dirty || g_nitro.settings_dirty) {
             /* A menu tab changed a setting: store it and update the Toolbox page. */
@@ -267,14 +364,20 @@ static int run_event_loop(plugin_app *app) {
             commit_fx(app);
         }
         if (nm_hub_take_dirty(&g_hub)) render_and_publish(app);
+        if (g_hub.visible && ++live_ticks >= LIVE_TICKS) {
+            live_ticks = 0;
+            publish_live(app);
+        }
 
         if (app->settings.nc.renderer && ++inject_ticks >= INJECT_POLL_TICKS) {
             inject_ticks = 0;
+            step("renderer");
             poll_renderer(app);
         }
 
         if (++ui_ticks >= UI_POLL_TICKS) {
             ui_ticks = 0;
+            step("Toolbox page");
             onion_ui_event_v1 event;
             onion_status status = onion_client_poll_ui_event(&app->client, &event);
             if (status == ONION_OK) {
@@ -315,6 +418,7 @@ int main(void) {
     (void)syscall(SYS_thr_set_name, -1, "galaxymenu.elf");
 
     nc_platform_log("[%s] starting %s %s\n", PLUGIN_ID, PLUGIN_NAME, PLUGIN_VERSION);
+    watch_for_crashes();
     (void)mkdir("/data/OnionHEN", 0777);
     (void)mkdir(NC_SHARED_DIR, 0777);
     (void)chmod(NC_SHARED_DIR, 0777);
@@ -331,14 +435,16 @@ int main(void) {
         nc_platform_log("[%s] cannot write %s\n", PLUGIN_ID, FX_STATE_PATH);
     }
 
+    step("menu setup");
     nc_app_init(&g_nitro, &app.settings.nc, NC_SHARED_DIR);
     nm_music_init(&g_music, NM_MUSIC_DIR, app.settings.volume, app.settings.repeat);
     nm_hub_init(&g_hub, &app.settings, &g_nitro, &app.fx, &g_music);
     /* A renderer left over from an earlier run compares sequence numbers:
      * start somewhere it has not seen. */
     app.screen.sequence = (uint32_t)time(NULL);
-    render_and_publish(&app);
 
+    /* Sign in first: whatever goes wrong with the window later, the Toolbox page is there. */
+    step("sign in to OnionHEN");
     const onion_status status = start_plugin(&app);
     int exit_code = 1;
     if (status == ONION_OK) {
@@ -349,11 +455,14 @@ int main(void) {
             access("/data/OnionHEN/plugins/NMNU00001.elf", F_OK) == 0) {
             send_notification(&app, "Holendersky's galaxy menu replaces ScreenFX, Nitro Cheats and the old NMNU00001 test build: delete SCFX00001.elf, NTRO00001.elf, NMNU00001.elf");
         }
+        step("first window");
+        render_and_publish(&app);
         exit_code = run_event_loop(&app);
     } else {
         nc_platform_log("[%s] startup failed: %s\n", PLUGIN_ID, onion_status_string(status));
     }
 
+    step("stop");
     stop_plugin(&app);
     nc_platform_log("[%s] stopped with exit_code=%d\n", PLUGIN_ID, exit_code);
     if (g_log_file) fclose(g_log_file);

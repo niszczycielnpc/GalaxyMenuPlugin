@@ -1,15 +1,27 @@
 # Holendersky's galaxy menu
 
-One big in-game menu for the PS5, as a plugin for [OnionHEN](https://github.com/aydencharles/onionHEN) —
-think "VSH menu on PSP", with more in it. Hold a button combo and a window opens in the middle of the
-screen with tabs for cheats, screen effects, a music player, power options, system info and settings.
-The running game is frozen while it is open and continues when you close it.
+**One menu for your jailbroken PS5: cheats, screen effects, music, ELF loader, power options and console info, over
+any game and over the home screen.** Think "VSH menu on PSP", with more in it.
+
+![The menu, Main tab](docs/main.png)
+
+Hold a button combo and a neon overlay opens. The running game is frozen while it is open and goes on when you close
+it. It is a single ELF file, loaded as a plugin by [OnionHEN](https://github.com/aydencharles/onionHEN).
 
 It replaces two earlier plugins: **Nitro Cheats** (memory scanner) and **ScreenFX** (screen effects).
 
-> **Status: 0.11,** A test release. It builds for the PS5 and the menu logic has host
-> tests, but it has had only a few runs on one console (PS5 firmware 9.60 and 14.00, OnionHEN). It loads a small
-> module into the system UI, so treat it as a beta and read [Safety](#safety) first.
+> **Status: 0.32, beta.** The menu in games and on the home screen, the ELF loader and the music player have been
+> used on one console with firmware 12.00. Older builds also ran on 9.60 and 14.00. It loads a small module into the
+> system UI, so please read [Safety](#safety) first. [Reports from other firmwares](#help-and-feedback) are very welcome.
+
+| | |
+| --- | --- |
+| ![ELF Loader tab](docs/elf-loader.png) | ![ScreenFX tab](docs/screenfx.png) |
+| ![Music tab](docs/music.png) | ![Settings tab in red](docs/settings-red.png) |
+
+*Pictures rendered on a PC with the plugin's own drawing code; the readings and file names in them are made up.*
+
+What is new in each version: see the [changelog](CHANGELOG.md).
 
 ## Features
 
@@ -17,10 +29,14 @@ It replaces two earlier plugins: **Nitro Cheats** (memory scanner) and **ScreenF
   restart into Safe Mode *(experimental)*, shut down *(experimental)*
 - **Nitro Cheats** – the full Nitro Cheats scanner (first scan, next scan, freeze values, saved lists)
 - **ScreenFX** – scanlines, vignette, colour tint, black bars, dimming and presets, live
-- **Music** – MP3 player with its own folder, track list, pause/stop, previous/next, volume, repeat and shuffle
+- **Music** – MP3 player that keeps playing in games and on the home screen, with its own folder, track list, pause/stop, previous/next, volume, repeat and shuffle
+- **ELF Loader** – lists `.elf` files from the console and USB drives, starts and stops them
 - **System** – firmware, running game, temperatures, IP, MAC, free space, ps5debug state
 - **Settings** – 8 menu colours, window size (70–130 %), window opacity, button combo, freeze options, reset
 - **Credits**
+- On every tab: CPU and SoC temperature gauges, volume, console info, and a side panel with the active
+  screen effects, the current track with a live equalizer, and the temperature of the last minute
+- Works on the **home screen** too (see [Home screen](#home-screen))
 - Settings are saved between sessions; a settings page also lives in the OnionHEN Toolbox
 
 ## Requirements
@@ -29,23 +45,30 @@ It replaces two earlier plugins: **Nitro Cheats** (memory scanner) and **ScreenF
 - An FTP client to copy files to the console
 - For the Nitro tab: `ps5debug-NG.elf` (see [Nitro tab](#nitro-tab))
 
-It is an OnionHEN plugin. It does **not** work with etaHEN: the two plugin formats are not compatible.
+OnionHEN changed the format of its plugin messages in v1.0.0-beta2. The menu speaks both the old and the new one and
+finds out by itself which it needs; `GLXY00001.log` says which one it was.
+
+For now it only works with OnionHEN. etaHEN and other HENs load a different kind of plugin; see [Planned](#planned).
 
 ## Install
 
-1. Delete the old `SCFX00001.elf` (ScreenFX), `NTRO00001.elf` (Nitro Cheats) and `NMNU00001.elf` (test build)
-   from `/data/OnionHEN/plugins/` if you have them. The menu reminds you if they are still there.
-2. Download `GLXY00001.elf` from the [Releases](../../releases) page.
-3. Upload it over FTP to `/data/OnionHEN/plugins/GLXY00001.installing`
-4. Rename it to `/data/OnionHEN/plugins/GLXY00001.elf`
-5. OnionHEN picks it up and starts it. Open **Toolbox → Plugins → Holendersky's galaxy menu**.
-6. Put your `.mp3` files in **`/data/OnionHEN/music/`**.
-7. **Restart the console once** when you come from 0.10 or older. Later builds replace their drawing
-   module in the system UI by themselves.
+1. Download `GLXY00001.elf` from the [Releases](../../releases) page.
+2. Upload it over FTP to `/data/OnionHEN/plugins/GLXY00001.installing`, then rename it to `GLXY00001.elf`.
+   (The detour keeps OnionHEN from starting a half-uploaded file.)
+3. OnionHEN starts it. You find its page under **Toolbox → Plugins → Holendersky's galaxy menu**.
+4. Hold **L1 + R1 + Touchpad** in a game, or on the home screen. The first time on the home screen it asks one
+   question, see [Home screen](#home-screen).
+5. Optional: put `.mp3` files in `/data/OnionHEN/music/` and `.elf` files in `/data/OnionHEN/galaxymenu/elf/`.
+
+**Updating:** replace the file the same way and restart the console.
+
+**Coming from the old plugins?** Delete `SCFX00001.elf` (ScreenFX), `NTRO00001.elf` (Nitro Cheats) and
+`NMNU00001.elf` (test build) from `/data/OnionHEN/plugins/`. The menu reminds you if they are still there.
 
 ## Usage
 
-Hold the combo (**L3 + R3** by default, about 0.1 s) to open and close the menu.
+Hold the combo (**L1 + R1 + Touchpad** by default, about 0.1 s) to open and close the menu. In *Settings* you can
+change it to L2 + R2 + Options, L3 + R3 + Touchpad or L3 + R3.
 
 | Input | Result |
 | --- | --- |
@@ -56,12 +79,41 @@ Hold the combo (**L3 + R3** by default, about 0.1 s) to open and close the menu.
 
 Restart, Safe Mode, shut down and close game ask for a second Cross within 5 seconds.
 
+### Home screen
+
+The PS5 system UI is a stack of layers, and which one can be seen on the home screen differs between firmwares.
+So the first time you use the combo there, a one-time setup runs: a small box appears on one layer after the
+other, about four seconds each. **Press Cross when you can see the box.** The menu opens there from then on.
+
+- While the menu is open, the home screen underneath does not react to the controller.
+- Wrong layer, or the menu disappeared after a firmware update? Use *Settings → Home screen: set up the display
+  again* (open the menu in a game if you cannot see it on the home screen), or delete
+  `/data/OnionHEN/galaxymenu/home_layer.txt` and restart the console.
+- If you never confirm a box, the menu's page in the Toolbox opens instead.
+- *Settings → Combo on the home screen opens* switches between this menu, the Toolbox page and nothing.
+
 ### Music tab
 
 Cross plays the selected track, Square pauses, Triangle stops, L1 / R1 go to the previous / next track,
 Left / Right change the volume, Options cycles *repeat all → repeat one → shuffle → off*.
 Tracks are read from `/data/OnionHEN/music/` (sorted by name, up to 256 files); open the tab or use
 *Look for new MP3 files* in Settings to rescan.
+
+### ELF Loader tab
+
+Shows the `.elf` files it finds; the list refreshes by itself when you plug in a drive or upload a file.
+
+| Shown as | Folder |
+| --- | --- |
+| Console | `/data/OnionHEN/galaxymenu/elf/` (created by the menu) |
+| Autostart | `/data/OnionHEN/payloads/` (OnionHEN starts these at boot) |
+| USB 0 - 3 | the main folder of the drive, `elf/`, `payloads/` and `OnionHEN/payloads/` |
+
+Cross starts a file, or stops it when it is running (press twice). The file goes to OnionHEN's own ELF loader
+(port 9020), and running programs are recorded the same way OnionHEN does it. If that loader does not answer, the
+file is sent to port 9021 instead; the menu can then not tell whether it is still running.
+OnionHEN plugins are refused here: those belong in `/data/OnionHEN/plugins/`.
+**An ELF can do anything on your console. Only start files you trust.**
 
 ### Nitro tab
 
@@ -75,13 +127,13 @@ not hide it in the console's own Settings screen.
 
 ## Good to know
 
-- In a game the window is drawn on the game's system UI layer. On the **home screen** that layer is not
-  shown, so by default the combo opens the menu's page in the Toolbox instead
-  (*Settings → Combo on the home screen opens*: Toolbox page / Window (experimental) / Off).
-- The menu only reads the pad; the game is frozen while the menu is open, so it does not react to your
+- The artwork is drawn by the plugin itself, in your menu colour. After a colour or opacity change the window is
+  rebuilt, which takes about a second. If the system UI cannot load the pictures, the menu falls back to plain panels.
+- In a game the menu only reads the pad; the game is frozen while the menu is open, so it does not react to your
   presses. If *Freeze the game* is off, the game still gets the button presses.
 - Screen effects are **overlays** drawn over the picture: no blur, sharpening or real rescaling.
-- Music output and playing music during a game are new and lightly tested.
+- The PS5 mutes programs that run in the background, so the plugin only decodes the music and its module inside the
+  system UI plays it. That way it is also heard during a game, mixed with the game's own sound.
 
 ## Safety
 
@@ -103,11 +155,13 @@ You use this at your own risk.
 
 | Problem | Try this |
 | --- | --- |
-| No page in the Toolbox | Check the file name is exactly `GLXY00001.elf` and that OnionHEN supports ELF plugins |
+| No page in the Toolbox | `GLXY00001.log` should say *signed in* and *ready* after *starting*. Check the file name is exactly `GLXY00001.elf` and that OnionHEN supports ELF plugins |
 | Combo does nothing | Check *Menu on screen* in the Toolbox page is on, and *Button combo* is not *Off* |
-| Old look or new features missing after an update | Restart the console (needed once when coming from 0.10) |
-| Nothing on the home screen | Check *Combo on the home screen opens*; send `renderer.log` (see below) |
+| Old look or new features missing after an update | Restart the console |
+| Nothing on the home screen | See [Home screen](#home-screen) and run the setup again; check *Combo on the home screen opens*; send `renderer.log` (see below) |
+| No music | Look at the volume in the Music tab, then send `renderer.log` (lines starting with `sound:`) and `GLXY00001.log` (`[music]`) |
 | MAC / firmware show *unknown* | Send `GLXY00001.log` with your firmware version |
+| Menu opens without the neon artwork | See the `artwork:` lines in `GLXY00001.log`; pick another colour or opacity to draw it again |
 | *Menu on screen* switched itself off | The system UI restarted right after loading; see the logs and open an issue |
 
 Logs and files on the console:
@@ -116,29 +170,51 @@ Logs and files on the console:
 | --- | --- |
 | `/data/OnionHEN/GLXY00001.log` | Plugin log |
 | `/data/OnionHEN/galaxymenu/renderer.log` | Drawing module log |
+| `/data/OnionHEN/galaxymenu/home_layer.txt` | Where the menu is drawn on the home screen |
+| `/data/OnionHEN/galaxymenu/skin/` | Menu artwork, drawn by the plugin |
+| `/data/OnionHEN/galaxymenu/elf/` | Your ELF files for the ELF Loader tab |
 | `/data/OnionHEN/galaxymenu/effects.ini` | Screen effects settings |
 | `/data/OnionHEN/plugins/GLXY00001.ini` | Saved settings |
 | `/data/OnionHEN/music/` | Your MP3 files |
 
-When you report a problem, please attach the logs and say which firmware and OnionHEN version you use.
 
-## Roadmap
+## Help and feedback
 
-- The menu on the home screen (in progress)
+This is made for the scene, by one person with one console, so your reports really help. Please open an
+[issue](../../issues) when something does not work, and also when it does, on a firmware nobody has confirmed yet.
+Say which **firmware**, which **OnionHEN version** and which **version of the menu** you use, what you did, and attach
+`GLXY00001.log` and `renderer.log`. The logs hold no account names or passwords, but they do
+show the console's local user number and the paths of files you start with the ELF Loader.
+
+Ideas and pull requests are welcome too.
+
+## Planned
+
+None of this works yet. It is the direction for the next versions, without dates:
+
+- **Support for more HENs**, such as NextHEN, next to OnionHEN
+- **Running with or without a HEN**: today the menu hangs on to hooks that OnionHEN puts into the system UI, so it has
+  to learn to place its own
+- **One ELF for everything**: the same file, whether a HEN loads it as a plugin or you send it to the console yourself
 - Screenshot, FTP on/off, update lock, fan threshold, battery and clock in the menu
-- Hide the MAC address in the console's own Settings screen
+- Hiding the MAC address in the console's own Settings screen
 
 ## Building from source
 
 The loader and the drawing module use OnionHEN internals, so the build runs inside an OnionHEN checkout.
+OnionHEN stopped publishing its source after **v1.0.0-beta2**, the last GPL-3.0 version, so that is the one to use. If
+you clone the main branch instead, `build.sh` switches it to that tag for you.
 
 ```sh
-git clone https://github.com/aydencharles/onionHEN
+git clone --branch v1.0.0-beta2 https://github.com/aydencharles/onionHEN
 git clone https://github.com/OnionBuddies/onionHEN-plugin-sdk
 export PS5_PAYLOAD_SDK=/path/to/ps5-payload-sdk
 ./build.sh onionHEN onionHEN-plugin-sdk     # -> build/bin/GLXY00001.elf
 tests/run_hub_test.sh                       # host tests (gcc and ffmpeg)
 ```
+
+`tests/preview.c` and `tests/preview.py` render every tab to a PNG on a PC, using the plugin's own layout and artwork
+code.
 
 You need the [PS5 Payload SDK](https://github.com/ps5-payload-dev/sdk) **with libc++** (its `libcxx.sh`),
 CMake 3.20+, Ninja and Python 3. `build.sh` adds one line to the OnionHEN `source/CMakeLists.txt` and skips
@@ -148,8 +224,8 @@ OnionHEN's own daemon targets.
 
 | Part | Runs in | Job |
 | --- | --- | --- |
-| `source/` | plugin process | Tabs and key logic (`nm_hub.c`), Nitro scanner (`nc_*.c`), music player (`nm_music.c`), system and power calls (`nm_sys.c`), settings, Toolbox page; publishes the window to `screen.bin` |
-| `renderer/` | SceShellUI | Draws PUI panels and labels centred on screen, draws the screen effects from `fx.bin`, reads the pad and sends key presses back in `input.bin` |
+| `source/` | its own process | Tabs and key logic (`nm_hub.c`), Nitro scanner (`nc_*.c`), music player (`nm_music.c`, `nm_audio.c`), ELF loader (`nm_elf.c`), system and power calls (`nm_sys.c`), artwork (`nm_skin.c`), sign-in to OnionHEN (`nm_session.c`), settings, Toolbox page; publishes the window to `screen.bin` and the equalizer to `live.bin` |
+| `renderer/` | SceShellUI | Lays the window out (`include/nm_view.h`) with PUI images, panels and labels, finds the home screen layer, draws the screen effects from `fx.bin`, plays the music (`include/nm_player.h`), reads the pad and sends key presses back in `input.bin` |
 
 ## Credits
 
@@ -161,6 +237,10 @@ OnionHEN's own daemon targets.
 - Pharaoh2k: ps5debug-NG
 - John Törnblom and contributors: [PS5 Payload SDK](https://github.com/ps5-payload-dev/sdk)
 - [minimp3](https://github.com/lieff/minimp3) by lieff (CC0)
+- [ps5-hud-dualsense-overlay](https://github.com/erickdavestech/ps5-hud-dualsense-overlay) by erickdavestech:
+  showed how to load pictures into system UI image widgets
+- [dcord](https://github.com/abhi245y/dcord) by abhi245y: found out that sound played from the system UI is heard
+  during games
 - The etaHEN team, whose work OnionHEN builds on
 
 ## License
