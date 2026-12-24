@@ -6,16 +6,15 @@ any game and over the home screen.** Think "VSH menu on PSP", with more in it.
 ![The menu, Main tab](docs/main.png)
 
 Hold a button combo and a neon overlay opens. The running game is frozen while it is open and goes on when you close
-it. It is loaded as a plugin by [OnionHEN](https://github.com/aydencharles/onionHEN) or, new and experimental, by
-[etaHEN](https://github.com/etaHEN/etaHEN).
+it. It runs under [OnionHEN](https://github.com/aydencharles/onionHEN), [etaHEN](https://github.com/etaHEN/etaHEN),
+[nexHEN](https://github.com/LightningMods/nexHEN), or with **kstuff alone (no HEN)** - the same single payload works in
+all of them.
 
 It replaces two earlier plugins: **Nitro Cheats** (memory scanner) and **ScreenFX** (screen effects).
 
-> **Status: 0.37, beta.** With OnionHEN, the menu in games and on the home screen, the ELF loader and the music player
-> have been used on one console with firmware 12.00. Support for etaHEN is new and experimental: on the same console the
-> menu opens and its options work. Older builds also ran on 9.60 and 12.00. It loads a small module
-> into the system UI, so please read [Safety](#safety) first. [Reports from other firmwares](#help-and-feedback) are very
-> welcome.
+> **Status: 0.45, beta.** The menu runs under OnionHEN, etaHEN, nexHEN and with kstuff alone (no HEN), in games and on
+> the home screen. Tested on firmware 12.00; older builds also ran on 9.60. It loads a small module into the system UI,
+> so please read [Safety](#safety) first. [Reports from other firmwares](#help-and-feedback) are very welcome.
 
 | | |
 | --- | --- |
@@ -44,10 +43,22 @@ What is new in each version: see the [changelog](CHANGELOG.md).
 - Works on the **home screen** too (see [Home screen](#home-screen))
 - Settings are saved between sessions; with OnionHEN a settings page also lives in its Toolbox
 
+### Themes
+
+Pick an animated background on the **Themes** tab. *Standard* is the original neon look; the others add effects over the
+menu without covering the text.
+
+| | |
+| --- | --- |
+| ![Snow theme](docs/theme-snow.png) | ![Fireworks theme](docs/theme-fireworks.png) |
+| *Snow - falling flakes and frosty corners* | *Fireworks - shells burst in the background* |
+| ![Anime Waifu theme](docs/theme-waifu.png) | |
+| *Anime Waifu - characters rest in the corners* | |
+
 ## Requirements
 
-- A jailbroken PS5 running **OnionHEN 0.9.0 or newer** (the version with ELF plugins), or **etaHEN** with its Toolbox
-  switched on *(experimental)*
+- A jailbroken PS5 running **OnionHEN 0.9.0 or newer** (the version with ELF plugins), **etaHEN** (Toolbox on) or
+  **nexHEN**, or **kstuff alone** with no HEN
 - An FTP client to copy files to the console
 - For the Nitro tab: `ps5debug-NG.elf` (see [Nitro tab](#nitro-tab))
 
@@ -55,15 +66,13 @@ OnionHEN changed the format of its plugin messages in v1.0.0-beta2. The menu spe
 finds out by itself which it needs; `GLXY00001.log` says which one it was.
 
 Run only one HEN at a time. The menu finds out by itself which one it is; the *System* tab shows it.
-For other HENs see [Planned](#planned).
 
 ## Install
 
 ### OnionHEN
 
 Download `GLXY00001.elf` from the [Releases](../../releases) page and upload it over FTP to `/data/OnionHEN/plugins/`:
-the menu loads from there. (Tip: upload as `GLXY00001.installing` and rename to `GLXY00001.elf`, so OnionHEN does not
-start a half-uploaded file.) Its page appears under **Toolbox → Plugins → Holendersky's galaxy menu**. Hold
+the menu loads from there. Its page appears under **Toolbox → Plugins → Holendersky's galaxy menu**. Hold
 **L1 + R1 + Touchpad** in a game or on the home screen; the first time on the home screen it asks one question, see
 [Home screen](#home-screen).
 
@@ -71,11 +80,13 @@ Optional: put `.mp3` files in `/data/GalaxyMenu/music/` and `.elf` files in `/da
 
 **Updating:** replace the file and restart the console.
 
-### etaHEN / nexHEN (experimental)
+### etaHEN / nexHEN
 
 Use the same `GLXY00001.elf` as for OnionHEN, from the [Releases](../../releases) page. Start etaHEN (or nexHEN,
-which is built on etaHEN) first, then upload the file over FTP to `/data/etaHEN/payloads/`: the menu loads from there.
-nexHEN is recognised and handled the same way as etaHEN; the *System* tab shows which one is running.
+which is built on etaHEN) first, then upload the file over FTP to `/data/etaHEN/payloads/` (for nexHEN,
+`/data/nexHEN/payloads/`). Open the HEN's **Payloads** menu and launch `GLXY00001.elf` from there - that is where the
+plugin is started, unlike OnionHEN where it loads from the **Plugins** tab. nexHEN is recognised and handled the same
+way as etaHEN; the *System* tab shows which one is running.
 
 A message says that the menu has started, and a second one when it is ready. Then hold **L1 + R1 + Touchpad**.
 
@@ -176,7 +187,7 @@ not hide it in the console's own Settings screen.
 ## Safety
 
 The plugin loads a drawing module into the PS5 system UI (SceShellUI), the same way OnionHEN loads its own
-Toolbox. That is the experimental part.
+Toolbox. That is the part to understand before you use it.
 
 - The module only loads when *Menu on screen* is on in the Toolbox page (on by default).
 - It hooks into the per-frame hook OnionHEN or etaHEN has already placed. If that hook is not found, it installs
