@@ -11,7 +11,7 @@ it. It is loaded as a plugin by [OnionHEN](https://github.com/aydencharles/onion
 
 It replaces two earlier plugins: **Nitro Cheats** (memory scanner) and **ScreenFX** (screen effects).
 
-> **Status: 0.35, beta.** With OnionHEN, the menu in games and on the home screen, the ELF loader and the music player
+> **Status: 0.37, beta.** With OnionHEN, the menu in games and on the home screen, the ELF loader and the music player
 > have been used on one console with firmware 12.00. Support for etaHEN is new and experimental: on the same console the
 > menu opens and its options work. Older builds also ran on 9.60 and 12.00. It loads a small module
 > into the system UI, so please read [Safety](#safety) first. [Reports from other firmwares](#help-and-feedback) are very
@@ -34,8 +34,10 @@ What is new in each version: see the [changelog](CHANGELOG.md).
 - **ScreenFX** – scanlines, vignette, colour tint, black bars, dimming and presets, live
 - **Music** – MP3 player that keeps playing in games and on the home screen, with its own folder, track list, pause/stop, previous/next, volume, repeat and shuffle
 - **ELF Loader** – lists `.elf` files from the console and USB drives, starts and stops them
-- **System** – firmware, running game, temperatures, IP, MAC, free space, ps5debug state
+- **System** – fan speed control (Auto / Quiet / Normal / Cool / Max), plus firmware, running game, temperatures, IP, MAC, free space, ps5debug state
+- **Processes** – lists running payloads and apps with their pid and closes the selected one (system processes are protected)
 - **Settings** – 8 menu colours, window size (70–130 %), window opacity, button combo, freeze options, reset
+- **Themes** – animated effects over the menu: Snow (flakes + frosty corner images), Fireworks, Anime Waifu (characters in the corners), or Standard
 - **Credits**
 - On every tab: CPU and SoC temperature gauges, volume, console info, and a side panel with the active
   screen effects, the current track with a live equalizer, and the temperature of the last minute
@@ -65,14 +67,15 @@ start a half-uploaded file.) Its page appears under **Toolbox → Plugins → Ho
 **L1 + R1 + Touchpad** in a game or on the home screen; the first time on the home screen it asks one question, see
 [Home screen](#home-screen).
 
-Optional: put `.mp3` files in `/data/OnionHEN/music/` and `.elf` files in `/data/OnionHEN/galaxymenu/elf/`.
+Optional: put `.mp3` files in `/data/GalaxyMenu/music/` and `.elf` files in `/data/GalaxyMenu/elf/`.
 
 **Updating:** replace the file and restart the console.
 
-### etaHEN (experimental)
+### etaHEN / nexHEN (experimental)
 
-Use the same `GLXY00001.elf` as for OnionHEN, from the [Releases](../../releases) page. Start etaHEN first, then upload
-the file over FTP to `/data/etaHEN/payloads/`: the menu loads from there.
+Use the same `GLXY00001.elf` as for OnionHEN, from the [Releases](../../releases) page. Start etaHEN (or nexHEN,
+which is built on etaHEN) first, then upload the file over FTP to `/data/etaHEN/payloads/`: the menu loads from there.
+nexHEN is recognised and handled the same way as etaHEN; the *System* tab shows which one is running.
 
 A message says that the menu has started, and a second one when it is ready. Then hold **L1 + R1 + Touchpad**.
 
@@ -84,9 +87,17 @@ What is different with etaHEN:
 - The menu needs the **etaHEN Toolbox**. It waits until the Toolbox is up, for a minute or so if it cannot tell; if the
   Toolbox is off, you get a message and the menu follows as soon as you switch it on.
 - There is no page in the Toolbox. Everything is in the menu's own *Settings* tab.
-- Logs, settings and music stay in `/data/OnionHEN/`, the same folders as below. The menu creates them.
+- Logs, settings, artwork and music all stay in `/data/GalaxyMenu/`, whatever launched the payload. The menu creates them.
 - The ELF Loader tab and the start of ps5debug-NG need an ELF loader on port 9021 (John Törnblom's elfldr), and cannot
   see whether a file is still running.
+
+### No HEN (kstuff only)
+
+The menu can run with no HEN, as long as kstuff is loaded. Send `GLXY00001.elf` to an ELF loader on port 9021 and hold
+the combo. Hooking the system UI needs a working userland `mprotect`; kstuff's HV bypass provides it, and the renderer
+goes through that instead of the ptrace-based kernel path a HEN would set up. If kstuff's HV mprotect is not available,
+the menu cannot be shown and `renderer.log` says so - load a HEN (OnionHEN, etaHEN or nexHEN) in that case. The
+`no_own_hook` file still turns the own-detour off.
 
 **Coming from the old plugins?** Delete `SCFX00001.elf` (ScreenFX), `NTRO00001.elf` (Nitro Cheats) and
 `NMNU00001.elf` (test build) from `/data/OnionHEN/plugins/`. The menu reminds you if they are still there.
@@ -114,7 +125,7 @@ other, about four seconds each. **Press Cross when you can see the box.** The me
 - While the menu is open, the home screen underneath does not react to the controller.
 - Wrong layer, or the menu disappeared after a firmware update? Use *Settings → Home screen: set up the display
   again* (open the menu in a game if you cannot see it on the home screen), or delete
-  `/data/OnionHEN/galaxymenu/home_layer.txt` and restart the console.
+  `/data/GalaxyMenu/home_layer.txt` and restart the console.
 - If you never confirm a box, the menu's page in the Toolbox opens instead (OnionHEN only).
 - *Settings → Combo on the home screen opens* switches between this menu, the Toolbox page and nothing.
 
@@ -122,7 +133,7 @@ other, about four seconds each. **Press Cross when you can see the box.** The me
 
 Cross plays the selected track, Square pauses, Triangle stops, L1 / R1 go to the previous / next track,
 Left / Right change the volume, Options cycles *repeat all → repeat one → shuffle → off*.
-Tracks are read from `/data/OnionHEN/music/` (sorted by name, up to 256 files); open the tab or use
+Tracks are read from `/data/GalaxyMenu/music/` (sorted by name, up to 256 files); open the tab or use
 *Look for new MP3 files* in Settings to rescan.
 
 ### ELF Loader tab
@@ -131,7 +142,7 @@ Shows the `.elf` files it finds; the list refreshes by itself when you plug in a
 
 | Shown as | Folder |
 | --- | --- |
-| Console | `/data/OnionHEN/galaxymenu/elf/` (created by the menu) |
+| Console | `/data/GalaxyMenu/elf/` (created by the menu) |
 | Autostart | `/data/OnionHEN/payloads/` (OnionHEN starts these at boot) |
 | etaHEN | `/data/etaHEN/payloads/` |
 | USB 0 - 3 | the main folder of the drive, `elf/`, `payloads/`, `OnionHEN/payloads/` and `etaHEN/payloads/` |
@@ -145,7 +156,7 @@ OnionHEN plugins are refused here: those belong in `/data/OnionHEN/plugins/`.
 ### Nitro tab
 
 The Nitro Cheats scanner works as before and needs **ps5debug-NG**. Put `ps5debug-NG.elf` in
-`/data/OnionHEN/nitro/`; the menu starts it for you. Saved address lists are kept there too.
+`/data/GalaxyMenu/nitro/`; the menu starts it for you. Saved address lists are kept there too.
 
 ### Hide MAC address
 
@@ -197,14 +208,14 @@ Logs and files on the console:
 
 | Path | What |
 | --- | --- |
-| `/data/OnionHEN/GLXY00001.log` | Plugin log |
-| `/data/OnionHEN/galaxymenu/renderer.log` | Drawing module log |
-| `/data/OnionHEN/galaxymenu/home_layer.txt` | Where the menu is drawn on the home screen |
-| `/data/OnionHEN/galaxymenu/skin/` | Menu artwork, drawn by the plugin |
-| `/data/OnionHEN/galaxymenu/elf/` | Your ELF files for the ELF Loader tab |
-| `/data/OnionHEN/galaxymenu/effects.ini` | Screen effects settings |
-| `/data/OnionHEN/plugins/GLXY00001.ini` | Saved settings |
-| `/data/OnionHEN/music/` | Your MP3 files |
+| `/data/GalaxyMenu/GLXY00001.log` | Plugin log |
+| `/data/GalaxyMenu/renderer.log` | Drawing module log |
+| `/data/GalaxyMenu/home_layer.txt` | Where the menu is drawn on the home screen |
+| `/data/GalaxyMenu/skin/` | Menu artwork, drawn by the plugin |
+| `/data/GalaxyMenu/elf/` | Your ELF files for the ELF Loader tab |
+| `/data/GalaxyMenu/effects.ini` | Screen effects settings |
+| `/data/GalaxyMenu/GLXY00001.ini` | Saved settings |
+| `/data/GalaxyMenu/music/` | Your MP3 files |
 
 
 ## Help and feedback
@@ -217,16 +228,38 @@ show the console's local user number and the paths of files you start with the E
 
 Ideas and pull requests are welcome too.
 
-## Planned
+## Home-screen app (PKG) — in progress
 
-None of this works yet. It is the direction for the next versions, without dates:
+A separate **GalaxyMenu** home-screen app is being built so the payload can be installed and launched without digging
+through a HEN's menus — useful above all on a console with **no HEN** (kstuff only), where there is no HEN tab to start
+a payload from. The app is a fake-signed PKG that, when opened, serves a small web page on `http://<PS5_IP>:9099/` to:
 
-- **Support for more HENs**, such as NextHEN, next to OnionHEN and etaHEN
-- **Running with or without a HEN**: today the menu hangs on to hooks that the HEN puts into the system UI, so it has
-  to learn to place its own
-- **One ELF for everything**: the same file, whether a HEN loads it as a plugin or you send it to the console yourself
-- Screenshot, FTP on/off, update lock, fan threshold, battery and clock in the menu
+- **install** the payload into a HEN folder — `/data/OnionHEN/plugins`, `/data/etaHEN/payloads`,
+  `/data/nexHEN/payloads` — or into `/data` for no HEN,
+- **load GalaxyMenu now** (runs the payload directly), and
+- show where the payload file is, so a `plgmgr` auto-loader user can drop it in and have it start too.
+
+The source for the app and the CI that builds the `.pkg` live in [`pkg/`](pkg/). Because a PS5 home-screen `eboot`
+must be a fake-signed static ELF and the `.pkg` needs the publishing tools, the `.pkg` is produced by a
+**GitHub Actions** workflow (see [`.github/workflows/`](.github/workflows/)) — the same way FPKGEx and ps5-pkg-builder
+ship theirs — and attached to the [Releases](../../releases) page.
+
+### Where the payload lives
+
+| Setup | Put `GLXY00001.elf` in |
+| --- | --- |
+| OnionHEN | `/data/OnionHEN/plugins/` |
+| etaHEN | `/data/etaHEN/payloads/` |
+| nexHEN | `/data/nexHEN/payloads/` |
+| No HEN / plgmgr | `/data/` (or wherever your auto-loader watches) |
+
+Whatever launches it, GalaxyMenu keeps its own files in `/data/GalaxyMenu/`.
+
+## Still planned
+
+- The home-screen PKG above (finishing the eboot loader and the CI `.pkg`)
 - Hiding the MAC address in the console's own Settings screen
+- Screenshot, FTP on/off, update lock, battery and clock in the menu
 
 ## Building from source
 
@@ -260,11 +293,17 @@ OnionHEN's own daemon targets.
 
 - Holendersky - assisting Claude
 - Claude (Anthropic) - AI developer
-- [OnionHEN](https://github.com/aydencharles/onionHEN) and the
-  [OnionHEN Plugin SDK](https://github.com/OnionBuddies/onionHEN-plugin-sdk): plugin system, remote ELF loader
+- [OnionHEN](https://github.com/aydencharles/onionHEN) / LightningMods and the
+  [OnionHEN Plugin SDK](https://github.com/OnionBuddies/onionHEN-plugin-sdk): plugin system, remote ELF loader,
+  `libonion_proc`, `libonion_elfldr`. The **fan control** (`/dev/icc_fan` ioctl) and **process kill** (DECID authid +
+  `sceKernelTerminateProcess`) were adapted from OnionHEN's `daemon_fan.cpp` and `daemon_fs.cpp`.
 - [onionHEN-ntp-plugin](https://github.com/OnionBuddies/onionHEN-ntp-plugin): project layout
 - Pharaoh2k: ps5debug-NG
-- John Törnblom and contributors: [PS5 Payload SDK](https://github.com/ps5-payload-dev/sdk)
+- John Törnblom and contributors: [PS5 Payload SDK](https://github.com/ps5-payload-dev/sdk) and its `install_app`
+  sample (home-screen app / `make_fself.py`)
+- [nexHEN](https://github.com/LightningMods/nexHEN) team: HEN compatibility target
+- The home-screen **PKG** method follows [FPKGEx](https://github.com/Arash847/FPKGEx) and
+  [ps5-pkg-builder](https://github.com/khaledq84ever/ps5-pkg-builder) (fake-signed eboot + CI packaging)
 - [minimp3](https://github.com/lieff/minimp3) by lieff (CC0)
 - [ps5-hud-dualsense-overlay](https://github.com/erickdavestech/ps5-hud-dualsense-overlay) by erickdavestech:
   showed how to load pictures into system UI image widgets

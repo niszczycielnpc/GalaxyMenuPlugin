@@ -3,11 +3,15 @@
 #define PLUGIN_ID "@ONION_PLUGIN_ID@"
 #define PLUGIN_VERSION "@ONION_PLUGIN_VERSION@"
 #define PLUGIN_NAME "@ONION_PLUGIN_NAME@"
-#define PLUGIN_LOG_PATH "/data/OnionHEN/@ONION_PLUGIN_ID@.log"
-#define PLUGIN_SETTINGS_PATH "/data/OnionHEN/plugins/@ONION_PLUGIN_ID@.ini"
+
+/* Everything the galaxy menu writes - logs, settings, artwork, IPC files - lives
+ * under one folder, independent of which HEN (if any) launched the payload. */
+#define NM_SHARED_DIR "/data/GalaxyMenu"
+
+#define PLUGIN_LOG_PATH NM_SHARED_DIR "/@ONION_PLUGIN_ID@.log"
+#define PLUGIN_SETTINGS_PATH NM_SHARED_DIR "/@ONION_PLUGIN_ID@.ini"
 
 /* Shared with the ShellUI renderer module (renderer/renderer.cpp). */
-#define NM_SHARED_DIR "/data/OnionHEN/galaxymenu"
 #define NM_SCREEN_PATH NM_SHARED_DIR "/screen.bin"
 #define NM_LIVE_PATH NM_SHARED_DIR "/live.bin"
 #define NM_SKIN_DIR NM_SHARED_DIR "/skin" /* menu artwork, drawn by the plugin */
@@ -19,7 +23,7 @@
 #define NM_ELF_DIR NM_SHARED_DIR "/elf"
 
 /* MP3 files go here (copy them over FTP). */
-#define NM_MUSIC_DIR "/data/OnionHEN/music"
+#define NM_MUSIC_DIR NM_SHARED_DIR "/music"
 
 /* Screen effects state (same record the ScreenFX plugin used). */
 #define FX_SHARED_DIR NM_SHARED_DIR
@@ -27,4 +31,7 @@
 #define FX_REQUEST_PATH NM_SHARED_DIR "/fx.request"
 
 /* Nitro Cheats files: ps5debug-NG.elf, saved address lists, scan candidates. */
-#define NC_SHARED_DIR "/data/OnionHEN/nitro"
+#define NC_SHARED_DIR NM_SHARED_DIR "/nitro"
+
+/* Legacy folder used before 0.45 (settings/logs were under the OnionHEN tree). */
+#define NM_LEGACY_SETTINGS_PATH "/data/OnionHEN/plugins/@ONION_PLUGIN_ID@.ini"

@@ -85,7 +85,7 @@ nm_inject_result nm_inject_poll(int hen, char *detail, size_t detail_size) {
         g_ready_since = 0;
         g_seen_at = now;
         g_told_no_toolbox = false;
-        if (hen == NM_HEN_ETAHEN && onion_ready_matches_pid(NM_WAIT_NAME, shellui)) {
+        if (nm_hen_chains_like_etahen(hen) && onion_ready_matches_pid(NM_WAIT_NAME, shellui)) {
             g_ready_since = now; /* loaded by an earlier start of the plugin and still waiting */
             snprintf(detail, detail_size, "already in ShellUI pid %d, waiting for etaHEN", (int)shellui);
             return NM_INJECT_LOADED;
@@ -95,7 +95,7 @@ nm_inject_result nm_inject_poll(int hen, char *detail, size_t detail_size) {
     if (g_ready_since != 0) {
         const bool nodir = onion_ready_matches_pid(NM_READY_NAME "_nodir", shellui);
         if (!nodir && now - g_ready_since < READY_TIMEOUT_SECONDS) return NM_INJECT_NOTHING;
-        if (!nodir && hen == NM_HEN_ETAHEN) { /* its Toolbox can be switched on at any time */
+        if (!nodir && hen == NM_HEN_ETAHEN) { /* only etaHEN's Toolbox can be switched on late; nexHEN is up already */
             if (g_told_no_toolbox) return NM_INJECT_NOTHING;
             g_told_no_toolbox = true;
             snprintf(detail, detail_size, "still waiting for the etaHEN Toolbox; check renderer.log");
@@ -110,7 +110,8 @@ nm_inject_result nm_inject_poll(int hen, char *detail, size_t detail_size) {
     }
 
     /* The renderer chains onto the HEN's frame hook, so that must exist first. */
-    const bool toolbox = hen == NM_HEN_NONE ? 1 /* nothing to wait for: we hook it ourselves */
+    const bool toolbox = hen == NM_HEN_NONE || hen == NM_HEN_NEXHEN
+                             ? 1 /* no HEN: we hook it ourselves. nexHEN: its ShellUI is already up when it launches us. */
                        : hen == NM_HEN_ETAHEN
                              ? now - g_seen_at >= ETAHEN_GRACE_SECONDS || nm_hen_etahen_age(shellui) >= ETAHEN_GRACE_SECONDS || nm_hen_etahen_toolbox_up(shellui)
                              : onion_ready_matches_pid(ONION_READY_TOOLBOX, shellui);

@@ -31,6 +31,7 @@ static const struct { const char *dir, *source; int usb; } k_folders[] = {
     {NM_ELF_DIR, "Console", 0},
     {"/data/OnionHEN/payloads", "Autostart", 0},
     {"/data/etaHEN/payloads", "etaHEN", 0},
+    {"/data/nexHEN/payloads", "nexHEN", 0},
     {"/mnt/usb%d", NULL, 1},
     {"/mnt/usb%d/elf", NULL, 1},
     {"/mnt/usb%d/payloads", NULL, 1},

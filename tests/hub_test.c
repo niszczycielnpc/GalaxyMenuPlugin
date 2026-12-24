@@ -21,6 +21,7 @@
 #include <math.h>
 
 #include "nm_audio.h"
+#include "nm_fan.h"
 #include "nm_hub.h"
 #include "nm_hen.h"
 #include "nm_player.h"
@@ -228,7 +229,7 @@ int main(int argc, char **argv) {
     snprintf(elf_root, sizeof(elf_root), "%s/console", dir);
     nm_elf_root = elf_root;
     mkdir(elf_root, 0777);
-    make_file(elf_root, "/data/OnionHEN/galaxymenu/x", "", 0);
+    make_file(elf_root, "/data/GalaxyMenu/x", "", 0);
     make_file(elf_root, "/system_tmp/onionhen/pid/x", "", 0);
 
     char music_dir[256];
@@ -343,6 +344,19 @@ int main(int argc, char **argv) {
     for (int i = 0; i < 10; ++i) key(NC_KEY_LEFT);
     CHECK(settings.scale == 70, "window size floor at 70");
 
+    printf("-- Themes tab\n");
+    to_tab(NM_TAB_THEMES);
+    settings.scene = NM_SCENE_STANDARD;
+    hub.cursor[NM_TAB_THEMES] = NM_SCENE_FIREWORKS;
+    key(NC_KEY_CROSS);
+    CHECK(settings.scene == NM_SCENE_FIREWORKS, "selecting a row sets the scene");
+    CHECK(render()->scene == NM_SCENE_FIREWORKS, "published scene follows");
+    hub.cursor[NM_TAB_THEMES] = NM_SCENE_SNOW;
+    key(NC_KEY_CROSS);
+    CHECK(settings.scene == NM_SCENE_SNOW && hub.settings_dirty, "scene change is saved");
+    key(NC_KEY_LEFT);
+    CHECK(settings.scene == NM_SCENE_FIREWORKS, "Left steps to the previous scene");
+
     printf("-- Credits\n");
     to_tab(NM_TAB_CREDITS);
     render();
@@ -352,6 +366,23 @@ int main(int argc, char **argv) {
     to_tab(NM_TAB_SYSTEM);
     render();
     CHECK(has_row("Firmware") || has_row("firmware"), "system info rows");
+    CHECK(has_row("Fan speed"), "fan row present");
+    settings.fan = NM_FAN_AUTO;
+    key(NC_KEY_RIGHT);
+    CHECK(settings.fan != NM_FAN_AUTO && hub.settings_dirty, "Right changes the fan preset and saves");
+    key(NC_KEY_LEFT);
+    CHECK(settings.fan == NM_FAN_AUTO, "Left steps back to Auto");
+
+    printf("-- Processes tab\n");
+    to_tab(NM_TAB_PROCS);
+    render();
+    CHECK(hub.proc_count >= 1, "process list populated");
+    CHECK(has_row("ps5debug.elf") || has_row("my_payload.elf"), "payloads listed");
+    hub.cursor[NM_TAB_PROCS] = 0;
+    key(NC_KEY_CROSS);
+    CHECK(hub.confirm, "first Cross asks to confirm the kill");
+    key(NC_KEY_CROSS);
+    CHECK(!hub.confirm, "second Cross acts");
 
     printf("-- Music tab\n");
     to_tab(NM_TAB_MUSIC);
@@ -465,7 +496,7 @@ int main(int argc, char **argv) {
         key(NC_KEY_CROSS);
         CHECK(!hub.elf.busy, "Cross on an empty list does nothing");
 
-        make_file(elf_root, "/data/OnionHEN/galaxymenu/elf/My tool 100%.elf", "\x7f" "ELF", 200000);
+        make_file(elf_root, "/data/GalaxyMenu/elf/My tool 100%.elf", "\x7f" "ELF", 200000);
         make_file(elf_root, "/data/OnionHEN/payloads/auto.elf", "\x7f" "ELF", 5000);
         make_file(elf_root, "/mnt/usb0/fan.ELF", "\x7f" "ELF", 3 << 20);
         make_file(elf_root, "/mnt/usb0/payloads/fake.elf", "not an elf", 5000);
@@ -548,7 +579,7 @@ int main(int argc, char **argv) {
 
         CHECK(select_row("fan"), "cursor on the USB file");
         char gone[300];
-        snprintf(gone, sizeof(gone), "%s/data/OnionHEN/galaxymenu/elf/My tool 100%%.elf", elf_root);
+        snprintf(gone, sizeof(gone), "%s/data/GalaxyMenu/elf/My tool 100%%.elf", elf_root);
         remove(gone);
         hub.next_elf_scan = 0;
         nm_hub_tick(&hub);
@@ -578,7 +609,7 @@ int main(int argc, char **argv) {
             for (int t = 0; t < NM_TAB_COUNT; ++t) {
                 to_tab(t);
                 render();
-                nm_view_build(&screen, &live, 1920, 1080, 1, out);
+                nm_view_build(&screen, &live, 1920, 1080, 1, 0.0f, out);
                 for (int i = 0; i < NM_EL_COUNT; ++i) {
                     if (out[i].visible && (out[i].x < -8 || out[i].y < -8 || out[i].x + out[i].w > 1928 ||
                                            out[i].y + out[i].h > 1088)) {

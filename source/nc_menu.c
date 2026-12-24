@@ -268,7 +268,7 @@ static void menu_close(nc_app *app) {
 static int job_start_debugger(nc_app *app) {
     if (nc_loader_find(g_job.loader_path, sizeof(g_job.loader_path)) != 0) {
         snprintf(g_job.error, sizeof(g_job.error),
-                 "No ps5debug ELF found - copy it to /data/OnionHEN/nitro/");
+                 "No ps5debug ELF found - copy it to /data/GalaxyMenu/nitro/");
         return NC_E_ARG;
     }
     nc_platform_log("loading %s\n", g_job.loader_path);
@@ -866,7 +866,7 @@ static void render_offline(nc_app *app, nc_screen_v1 *screen) {
         row(screen, 6, NC_STYLE_NORMAL, g_loader_path, "", "");
     } else {
         row(screen, 5, NC_STYLE_WARN, "No ps5debug ELF found on the console.", "", "");
-        row(screen, 6, NC_STYLE_NORMAL, "Copy ps5debug-NG.elf to /data/OnionHEN/nitro/", "", "");
+        row(screen, 6, NC_STYLE_NORMAL, "Copy ps5debug-NG.elf to /data/GalaxyMenu/nitro/", "", "");
     }
     screen->selected = (uint8_t)app->cursor[NC_SCR_OFFLINE];
     snprintf(screen->footer, sizeof(screen->footer), "Cross: select    Circle: close");

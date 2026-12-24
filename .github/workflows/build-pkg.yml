@@ -1,0 +1,77 @@
+# Builds the GalaxyMenu payload and the home-screen .pkg, and attaches them to a release.
+#
+# This runs on GitHub's Ubuntu runners, where FUSE/AppImage packagers work (unlike a
+# sandbox). It follows the FPKGEx / ps5-pkg-builder approach: compile with the PS5
+# Payload SDK, fake-sign the eboot, then package with Packwright.
+#
+# The packaging step needs a Packwright release URL (set PACKWRIGHT_URL as a repo
+# variable). Until the eboot is linked as a signable ET_EXEC (see pkg/README.md), the
+# job still builds and uploads the payload ELF so Releases always has something usable.
+
+name: build-pkg
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld llvm cmake ninja-build python3 python3-pyelftools imagemagick fuse libfuse2
+
+      - name: Install PS5 Payload SDK
+        run: |
+          curl -L -o /tmp/sdk.tar.gz \
+            https://github.com/ps5-payload-dev/sdk/releases/latest/download/ps5-payload-sdk.tar.gz
+          sudo mkdir -p /opt/ps5-payload-sdk
+          sudo tar xf /tmp/sdk.tar.gz -C /opt/ps5-payload-sdk
+          echo "PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk" >> "$GITHUB_ENV"
+
+      - name: Build the plugin payload (GLXY00001.elf)
+        run: |
+          git clone --depth 1 -b v1.0.0-beta2 https://github.com/aydencharles/onionHEN /tmp/onion || true
+          git clone --depth 1 https://github.com/OnionBuddies/onionHEN-plugin-sdk /tmp/plugin-sdk
+          PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk BUILD_DIR=/tmp/build ./build.sh /tmp/onion /tmp/plugin-sdk
+          cp /tmp/build/bin/GLXY00001.elf pkg/GLXY00001.elf
+
+      - name: Build the home-screen app (eboot)
+        working-directory: pkg
+        run: |
+          make ONION_LIB=/tmp/build/lib \
+               ONION_INC=/tmp/onion/source/libonion_elfldr/include || \
+            echo "::warning::eboot packaging step needs the ET_EXEC linker wiring (see pkg/README.md)"
+
+      - name: Package the .pkg with Packwright
+        if: ${{ vars.PACKWRIGHT_URL != '' }}
+        working-directory: pkg
+        run: |
+          curl -L -o packwright.AppImage "${{ vars.PACKWRIGHT_URL }}"
+          chmod +x packwright.AppImage
+          mkdir -p app/sce_sys
+          cp eboot.bin app/ 2>/dev/null || true
+          cp -r sce_sys/* app/sce_sys/
+          ./packwright.AppImage package app GalaxyMenu.pkg || \
+            echo "::warning::Packwright packaging failed; check the eboot and param.json"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: GalaxyMenu
+          path: |
+            pkg/GLXY00001.elf
+            pkg/GalaxyMenu.pkg
+
+      - name: Attach to release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            pkg/GLXY00001.elf
+            pkg/GalaxyMenu.pkg

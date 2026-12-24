@@ -48,10 +48,19 @@ extern "C" {
 #define NM_PLUGIN_ID "GLXY00001"
 #endif
 
+/* Bound to the weak externs in libonion_detour (global scope, external linkage - must stay outside
+ * the anonymous namespace below). With no HEN, kstuff makes sceKernelMprotect work from userland
+ * (the "HV bypass"); the detour library and our own patches go through it. Filled and probed in
+ * resolve_symbols. */
+int (*sceKernelMprotect)(void *addr, size_t len, int prot) = nullptr;
+bool has_hv_bypass = false;
+
 namespace {
 
-/* ShellUI is sandboxed: the plugin's /data/OnionHEN is /user/data/OnionHEN here. */
-const char *const kDirCandidates[] = {"/user/data/OnionHEN/galaxymenu", "/data/OnionHEN/galaxymenu"};
+/* ShellUI is sandboxed: the plugin's /data/GalaxyMenu is /user/data/GalaxyMenu here.
+ * The OnionHEN paths are kept as a fallback for a renderer meeting an older plugin. */
+const char *const kDirCandidates[] = {"/user/data/GalaxyMenu", "/data/GalaxyMenu",
+                                      "/user/data/OnionHEN/galaxymenu", "/data/OnionHEN/galaxymenu"};
 char g_dir[64], g_scene_path[48] = "Game";
 char g_log_path[96], g_screen_path[96], g_input_path[96], g_input_tmp_path[96], g_fx_path[96];
 char g_live_path[96], g_layer_path[96];
@@ -322,6 +331,15 @@ MonoObject *target_of(uint32_t handle) { return handle ? mono_gchandle_get_targe
 /* Creates a named Panel on `root`. rgba == nullptr leaves it transparent. */
 MonoObject *make_panel(MonoObject *root, const char *name, float x, float y, float w, float h, const uint8_t *rgba);
 
+/* Points an Image widget at the artwork file for `image`. */
+void load_image_source(MonoObject *box, int image) {
+  char path[128], uri[144];
+  art_path(path, sizeof(path), g_art_dir, g_art_ready, image);
+  snprintf(uri, sizeof(uri), "file://%s", path);
+  void *load_args[1] = {mono_string_new(g_domain, uri)};
+  invoke(g_image_load, box, load_args);
+}
+
 MonoObject *make_image(MonoObject *parent, const char *name, const nm_elem &e, float y) {
   MonoObject *box = mono_object_new(g_domain, g_image_class);
   if (!box) return nullptr;
@@ -334,11 +352,7 @@ MonoObject *make_image(MonoObject *parent, const char *name, const nm_elem &e, f
   /* Hidden images wait off screen. Without this the system UI drops their pictures and
    * loads them again when they come back, which shows as a blink. */
   set_bool(g_image_class, box, "SuppressResourceCacheOut", true);
-  char path[128], uri[144];
-  art_path(path, sizeof(path), g_art_dir, g_art_ready, e.image);
-  snprintf(uri, sizeof(uri), "file://%s", path);
-  void *load_args[1] = {mono_string_new(g_domain, uri)};
-  invoke(g_image_load, box, load_args);
+  load_image_source(box, e.image);
   void *args[1] = {box};
   invoke(g_append_child, parent, args);
   return box;
@@ -414,6 +428,7 @@ void update_element(int index) {
   if (memcmp(&e, &was, sizeof(e)) != 0) ++(e.kind == NM_E_IMAGE ? g_changed_images : e.kind == NM_E_PANEL ? g_changed_panels : g_changed_texts);
   if (y != old_y) set_float(klass, outer, "Y", y);
   if (!e.visible) { was.visible = 0; return; } /* the rest can wait until it is shown */
+  if (e.kind == NM_E_IMAGE && e.image != was.image) load_image_source(outer, e.image); /* a slot that changed picture */
   if (e.x != was.x) set_float(klass, outer, "X", e.x);
   if (e.w != was.w) set_float(klass, outer, "Width", e.w);
   if (e.h != was.h) set_float(klass, outer, "Height", e.h);
@@ -459,8 +474,10 @@ LayoutKey key_of(const nm_screen_v1 &s) {
   return k;
 }
 
+float g_anim_t; /* seconds since start, for the animated background scenes */
+
 void build_view() {
-  nm_view_build(&g_want, &g_live, g_width, g_height, g_with_art, g_elems);
+  nm_view_build(&g_want, &g_live, g_width, g_height, g_with_art, g_anim_t, g_elems);
 }
 
 /* Takes the whole window off the screen at once: everything hangs on one panel. */
@@ -1141,7 +1158,7 @@ const char *class_name(MonoObject *obj) {
 }
 
 void open_toolbox_page() {
-  if (g_hen == NM_HEN_ETAHEN) { logf("toolbox: etaHEN has no page for this plugin"); return; }
+  if (nm_hen_chains_like_etahen(g_hen)) { logf("toolbox: %s has no page for this plugin", nm_hen_name(g_hen)); return; }
   static int logs;
   const bool log = logs < 30;
   if (log) ++logs;
@@ -1191,6 +1208,7 @@ int g_plan_logs;
 void tick() {
   if (g_retired) return;
   ++g_frame;
+  g_anim_t = (float)g_frame / 60.0f;
   if (g_frame % 60 == 30 && !g_retiring) check_retire();
   if (g_retiring) {
     /* Take everything down a little per frame, then go quiet for good. */
@@ -1247,6 +1265,11 @@ void tick() {
         for (int i = 0; i < NM_EQ_BANDS; ++i) update_element(NM_EL_EQ + i);
       }
     }
+  }
+  /* Animated background scenes (snow, fireworks, waifu motes) move every frame. */
+  if (g_built == NM_EL_COUNT && g_want.visible && g_want.scene != NM_SCENE_STANDARD && !g_dirty && g_frame % 2 == 0) {
+    build_view();
+    for (int i = NM_EL_PART; i < NM_EL_COUNT; ++i) update_element(i);
   }
   /* A user may log in after boot; retry the pad a few times per second. */
   if (g_pad >= 0 || g_frame % 20 == 0) poll_pad();
@@ -1367,9 +1390,19 @@ bool resolve_symbols(pid_t pid) {
              sym(pad, "scePadReadState", scePadReadState); }
   static const char *const kernels[] = {"libkernel_sys.sprx", "libkernel_web.sprx", "libkernel.sprx"};
   for (const char *name : kernels) {
-    const int kernel = scePthreadSetprio ? 0 : get_module_handle(pid, name);
-    if (kernel && sym(kernel, "scePthreadSetprio", scePthreadSetprio)) sym(kernel, "scePthreadSelf", scePthreadSelf);
+    const int kernel = (scePthreadSetprio && sceKernelMprotect) ? 0 : get_module_handle(pid, name);
+    if (!kernel) continue;
+    if (sym(kernel, "scePthreadSetprio", scePthreadSetprio)) sym(kernel, "scePthreadSelf", scePthreadSelf);
+    if (!sceKernelMprotect) sym(kernel, "sceKernelMprotect", sceKernelMprotect);
   }
+  /* Probe kstuff's userland mprotect once, exactly as OnionHEN's ShellUI does: if it can make a
+   * page RWX, detours can use it - the only way to patch the system UI with no HEN. */
+  if (sceKernelMprotect) {
+    alignas(0x4000) static uint8_t probe[0x4000];
+    has_hv_bypass = sceKernelMprotect(probe, sizeof(probe), PROT_READ | PROT_WRITE | PROT_EXEC) == 0;
+  }
+  logf("init: hv-bypass mprotect=%d (sceKernelMprotect=%p)", has_hv_bypass ? 1 : 0,
+       reinterpret_cast<void *>(sceKernelMprotect));
   const int audio = get_module_handle(pid, "libSceAudioOut.sprx");
   if (audio) {
     sym(audio, "sceAudioOutInit", sceAudioOutInit);
@@ -1399,6 +1432,17 @@ MonoImage *open_image(const char *file) {
 
 /* Diagnostics for the home screen work: which scenes exist, what they are, and
  * what LayerManager / Scene / Widget offer. Written once per renderer start. */
+/* The Mono introspection dump below is heavy: it walks every method and property of several classes
+ * and takes the Mono loader lock while it does. That stalls whatever else runs on Mono in ShellUI -
+ * under nexHEN, which keeps patching the React-Native home screen, it froze the UI for the whole
+ * load and could take ShellUI down. It is a development aid only, so it is off unless the user drops
+ * an empty "log_mono" in the menu folder. The menu itself never needs it. */
+bool verbose_logging() {
+  char path[96];
+  snprintf(path, sizeof(path), "%s/log_mono", g_dir);
+  return access(path, F_OK) == 0;
+}
+
 void dump_members(MonoClass *klass, const char *label) {
   if (!klass) return;
   char line[220];
@@ -1440,6 +1484,7 @@ void describe_scene(const char *label, MonoObject *scene) {
 }
 
 void probe_scenes(MonoClass *layers, MonoMethod *find) {
+  if (!verbose_logging()) return; /* diagnostic only; skipping it keeps the load light and lock-free */
   static const char *const kNames[] = {
       "Game", "Home", "HomeUI", "HomeScreen", "Shell", "ShellUI", "System", "SystemUI", "SystemOverlay",
       "Top", "TopMenu", "Overlay", "Dialog", "SystemDialog", "Popup", "Common", "Background", "Foreground",
@@ -1560,6 +1605,17 @@ bool resolve_ui(bool quiet) {
 
 struct alignas(16) Block16 { uint64_t low, high; };
 
+/* Make [addr, addr+len) readable, writable and executable. Prefer kstuff's userland mprotect (the
+ * HV bypass) when it is there - it is the only path that works with no HEN. Fall back to the
+ * ptrace-based kernel path only under a HEN; with no HEN that path fails and can reset ShellUI, so
+ * there we report failure instead and the caller gives up cleanly. */
+int rwx_protect(uint64_t addr, uint64_t len) {
+  const int prot = PROT_READ | PROT_WRITE | PROT_EXEC;
+  if (has_hv_bypass && sceKernelMprotect && sceKernelMprotect(reinterpret_cast<void *>(addr), len, prot) == 0) return 0;
+  if (g_hen == NM_HEN_NONE) return -1;
+  return kernel_mprotect(getpid(), addr, len, prot);
+}
+
 /*
  * Other ways to write a detour: a jump through a pointer elsewhere, `mov rax, target; jmp rax`,
  * or a short jump to one of these. Returns where the target is stored, 0 when it is none of them.
@@ -1569,7 +1625,7 @@ uint64_t find_target_slot(uint64_t address) {
   for (int hops = 0; hops < 4; ++hops) {
     /* System code can be execute-only; make it readable first. */
     const uint64_t first = address & ~(kPage - 1), last = (address + 15) & ~(kPage - 1);
-    if (kernel_mprotect(getpid(), first, last - first + kPage, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) return 0;
+    if (rwx_protect(first, last - first + kPage) != 0) return 0;
     uint8_t code[16];
     memcpy(code, reinterpret_cast<const void *>(address), sizeof(code));
     int32_t offset;
@@ -1599,7 +1655,7 @@ bool chain_hook(const char *label, MonoMethod *method, uint64_t mine, uint64_t *
   if (!address || (address & 15) != 0) { if (!quiet) logf("hook: bad %s address %#lx", label, address); return false; }
 
   constexpr uint64_t kPage = 0x4000;
-  if (kernel_mprotect(getpid(), address & ~(kPage - 1), kPage, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+  if (rwx_protect(address & ~(kPage - 1), kPage) != 0) {
     if (!quiet) logf("hook: mprotect failed at %#lx", address);
     return false;
   }
@@ -1609,13 +1665,33 @@ bool chain_hook(const char *label, MonoMethod *method, uint64_t mine, uint64_t *
   memcpy(current, reinterpret_cast<const void *>(address), sizeof(current));
   static const uint8_t kJump[6] = {0xff, 0x25, 0, 0, 0, 0};
   if (memcmp(current, kJump, sizeof(kJump)) != 0) {
-    const uint64_t slot = g_hen == NM_HEN_ETAHEN ? find_target_slot(address) : 0;
+    const uint64_t slot = g_hen != NM_HEN_ONION ? find_target_slot(address) : 0;
     uint64_t target_now = 0;
     if (slot) memcpy(&target_now, reinterpret_cast<const void *>(slot), sizeof(target_now));
     if (target_now) {
       if (*seen != target_now) { *seen = target_now; return false; }
       *original = target_now;
-      const bool swapped = __sync_bool_compare_and_swap(reinterpret_cast<uint64_t *>(slot), target_now, mine);
+      bool swapped;
+      if (slot >= address && slot + sizeof(uint64_t) <= address + sizeof(Block16)) {
+        /* The target lives inside the 16-byte method entry (mov r11,imm64; jmp r11, or mov rax,...).
+         * Patch it with the same atomic 16-byte write as the jmp [rip] case: a thread running the
+         * method must never read a half-updated address and jump into hyperspace (that reset
+         * SceShellUI under nexHEN). cmpxchg16b also fails cleanly if the HEN rewrote it meanwhile. */
+        uint8_t want[sizeof(Block16)];
+        memcpy(want, current, sizeof(want));
+        memcpy(want + (slot - address), &mine, sizeof(mine));
+        Block16 expected, desired;
+        memcpy(&expected, current, sizeof(expected));
+        memcpy(&desired, want, sizeof(desired));
+        unsigned char exchanged = 0;
+        __asm__ volatile("lock; cmpxchg16b %1; sete %0"
+                         : "=q"(exchanged), "+m"(*target), "+a"(expected.low), "+d"(expected.high)
+                         : "b"(desired.low), "c"(desired.high)
+                         : "cc", "memory");
+        swapped = exchanged != 0;
+      } else {
+        swapped = __sync_bool_compare_and_swap(reinterpret_cast<uint64_t *>(slot), target_now, mine);
+      }
       logf("hook: %s=%#lx (%02x %02x) slot=%#lx previous=%#lx mine=%#lx %s", label, address, current[0], current[1], slot,
            target_now, mine, swapped ? "chained" : "changed under us, not installed");
       return swapped;
@@ -1628,7 +1704,7 @@ bool chain_hook(const char *label, MonoMethod *method, uint64_t mine, uint64_t *
   }
   uint64_t previous;
   memcpy(&previous, current + 6, sizeof(previous));
-  if (g_hen == NM_HEN_ETAHEN && *seen != previous) { *seen = previous; return false; }
+  if (g_hen != NM_HEN_ONION && *seen != previous) { *seen = previous; return false; }
   *original = previous; /* must be in place before the first call arrives */
 
   uint8_t wanted[16];
@@ -1677,7 +1753,7 @@ bool install_own_hook(const char *label, MonoMethod *method, void *mine, void **
   if (!address || (address & 15) != 0) { logf("hook: bad %s address %#lx", label, address); return false; }
 
   constexpr uint64_t kPage = 0x4000;
-  if (kernel_mprotect(getpid(), address & ~(kPage - 1), kPage, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+  if (rwx_protect(address & ~(kPage - 1), kPage) != 0) {
     logf("hook: mprotect failed at %#lx", address);
     return false;
   }
@@ -1686,11 +1762,26 @@ bool install_own_hook(const char *label, MonoMethod *method, void *mine, void **
     logf("hook: %s at %#lx is already detoured; not installing our own over it", label, address);
     return false;
   }
+  /* Log the live prologue first; it is on disk before the relocation that may fault ShellUI, so a
+   * crash still leaves us the bytes to make the relocator handle this method next time. */
+  logf("hook: own %s=%#lx prologue %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x",
+       label, address, code[0], code[1], code[2], code[3], code[4], code[5], code[6], code[7], code[8], code[9],
+       code[10], code[11], code[12], code[13], code[14], code[15]);
   void *trampoline = DetourFunction(address, mine);
   if (!trampoline) { logf("hook: installing our own %s at %#lx failed", label, address); return false; }
   *original = trampoline;
   logf("hook: own %s=%#lx installed (original=%p)", label, address, trampoline);
   return true;
+}
+
+/* With no HEN the plugin installs its own detour so the menu can appear - on by default, so nothing
+ * has to be set up. It uses the same two-phase relocating detour OnionHEN uses to place its own
+ * hooks, and fails safe (no patch, no crash) if a prologue cannot be relocated. A "no_own_hook" file
+ * in the menu folder is an escape hatch to turn it off should it ever misbehave on some firmware. */
+bool own_hook_disabled() {
+  char path[96];
+  snprintf(path, sizeof(path), "%s/no_own_hook", g_dir);
+  return access(path, F_OK) == 0;
 }
 
 bool own_update_hook() {
@@ -1707,6 +1798,39 @@ bool own_input_hook() {
   return install_own_hook("GamePad.GetData", mono_class_get_method_from_name(pad, "GetData", 1),
                           reinterpret_cast<void *>(&get_data_hook), reinterpret_cast<void **>(&g_prev_get_data));
 }
+
+/* Dry run: just write the live method prologue to the log. Safe (no patching), so even without the
+ * opt-in we learn the bytes a future own-detour must relocate. Used when nothing has detoured the
+ * method to chain onto (nexHEN hooks the home screen through React Native, not this Mono method). */
+void log_method_prologue(const char *label, MonoMethod *method) {
+  const uint64_t address = method ? mono_compile_method(method) : 0;
+  if (!address) { logf("hook: %s has no address to probe", label); return; }
+  constexpr uint64_t kPage = 0x4000;
+  if (rwx_protect(address & ~(kPage - 1), kPage) != 0) {
+    logf("hook: %s=%#lx cannot be made readable to probe", label, address);
+    return;
+  }
+  const uint8_t *c = reinterpret_cast<const uint8_t *>(address);
+  logf("hook: %s=%#lx not detoured here; prologue %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x",
+       label, address, c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10], c[11], c[12], c[13], c[14], c[15]);
+}
+
+void log_update_prologue() {
+  MonoImage *pui = open_image("Sce.PlayStation.PUI.dll");
+  MonoClass *application = pui ? mono_class_from_name(pui, "Sce.PlayStation.PUI", "Application") : nullptr;
+  log_method_prologue("Update", application ? mono_class_get_method_from_name(application, "Update", 0) : nullptr);
+}
+
+void log_input_prologue() {
+  MonoImage *core = open_image("Sce.PlayStation.Core.dll");
+  MonoClass *pad = core ? mono_class_from_name(core, "Sce.PlayStation.Core.Input", "GamePad") : nullptr;
+  if (pad) log_method_prologue("GamePad.GetData", mono_class_get_method_from_name(pad, "GetData", 1));
+}
+
+/* True only with no HEN at all: nothing has detoured the method, so chaining has nothing to grab and
+ * the menu can appear only if we install our own detour. nexHEN does place a Mono detour (a
+ * mov r11,imm64; jmp r11 one), so it chains like the others. */
+static bool hen_needs_own_hook(int hen) { return hen == NM_HEN_NONE; }
 
 /* ---- sound: plays what the plugin decodes (nm_audio.h says why it happens here) ---- */
 
@@ -1782,6 +1906,8 @@ int main() {
     static nm_screen_v1 first;
     if (read_screen(&first)) g_hen = first.hen;
   }
+  /* Only etaHEN (2.5B) switches its Toolbox on late and needs the endless wait; nexHEN hooks at
+   * boot through React Native, so there is nothing to wait for - treat it like no HEN here. */
   const bool patient = g_hen == NM_HEN_ETAHEN;
   logf("init: running under %s", nm_hen_name(g_hen));
   if (patient) onion_ready_signal_pid(NM_WAIT_NAME, pid);
@@ -1792,12 +1918,31 @@ int main() {
     if (have_ui) {
       g_rebuild = true; /* the first tick draws whatever fx.bin holds */
       g_armed = true;
-      hooked = g_hen == NM_HEN_NONE ? own_update_hook()
-                                    : chain_update_hook(open_image("Sce.PlayStation.PUI.dll"), quiet);
+      if (hen_needs_own_hook(g_hen)) {
+        /* No HEN: chain onto an existing detour if one happens to be there (an unrecognised HEN),
+         * otherwise install our own. The own detour needs a working userland mprotect - kstuff's HV
+         * bypass - since there is no HEN kernel path; without it the menu needs a HEN. */
+        hooked = chain_update_hook(open_image("Sce.PlayStation.PUI.dll"), true);
+        if (!hooked && attempt == 1) log_update_prologue();
+        if (!hooked && !has_hv_bypass) {
+          if (attempt == 1) logf("hook: no HEN and no kstuff HV mprotect here; the in-game menu needs a HEN");
+        } else if (!hooked && own_hook_disabled()) {
+          if (attempt == 1) logf("hook: own-detour disabled by %s/no_own_hook", g_dir);
+        } else if (!hooked) {
+          hooked = own_update_hook();
+        }
+      } else {
+        hooked = chain_update_hook(open_image("Sce.PlayStation.PUI.dll"), quiet);
+      }
       if (!hooked) g_armed = false;
     }
     if (hooked) logf("init: hooked on attempt %d", attempt);
     else {
+      /* With no HEN there is nothing to chain onto and retrying never changes that, so one try is
+       * enough: give up now and let init restore the authid instead of churning ShellUI (and
+       * holding it elevated) for two minutes, which could reset it. own-detour, when enabled, also
+       * either takes on the first try or not at all. */
+      if (g_hen == NM_HEN_NONE) break;
       sleep(attempt <= kAttempts ? 1 : 3);
       if (patient) check_retire();
       if (g_retiring) break;
@@ -1808,8 +1953,18 @@ int main() {
    * tmpfs next to OnionHEN's own, so it cannot survive a reboot.
    * OnionHEN may place its own controller hook a little later than the frame hook. */
   if (ok) onion_ready_signal_pid(NM_READY_NAME, pid);
-  for (int attempt = 1; ok && attempt <= 60 && !g_input_hooked; ++attempt) {
-    g_input_hooked = g_hen == NM_HEN_NONE ? own_input_hook() : chain_input_hook(attempt != 1 && attempt != 60);
+  /* nexHEN never detours GamePad.GetData, so there is nothing to chain onto; try a few times and
+   * stop rather than spinning for a minute (the menu still works, the home screen just keeps moving
+   * underneath it). The others may place their controller hook a little after the frame hook. */
+  const int input_attempts = g_hen == NM_HEN_NEXHEN ? 3 : 60;
+  for (int attempt = 1; ok && attempt <= input_attempts && !g_input_hooked; ++attempt) {
+    if (hen_needs_own_hook(g_hen)) {
+      g_input_hooked = chain_input_hook(true);
+      if (!g_input_hooked && attempt == 1) log_input_prologue();
+      if (!g_input_hooked && has_hv_bypass && !own_hook_disabled()) g_input_hooked = own_input_hook();
+    } else {
+      g_input_hooked = chain_input_hook(attempt != 1 && attempt != input_attempts);
+    }
     if (!g_input_hooked) sleep(1);
   }
   if (old_authid) set_proc_authid(pid, old_authid);

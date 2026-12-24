@@ -8,6 +8,7 @@
 #include <string.h>
 
 #include "nm_audio.h"
+#include "nm_fan.h"
 #include "plugin_config.h"
 
 #define STATUS_MS 4000
@@ -18,9 +19,31 @@
 #define MUSIC_FIRST_ROW 3
 #define ELF_ROWS 9
 #define ELF_SCAN_MS 2000 /* notices a USB drive or an upload by itself */
+#define PROC_ROWS 9
+#define PROC_SCAN_MS 2000 /* keeps the process list fresh while it is open */
 
 static const char *const k_tab_names[NM_TAB_COUNT] = {"Main", "Nitro Cheats", "ScreenFX", "Music", "ELF Loader",
-                                                      "System", "Settings", "Credits"};
+                                                      "System", "Processes", "Settings", "Themes", "Credits"};
+
+/* Fan speed presets: name and the temperature (Celsius) at which the fan ramps up.
+ * Lower = fan spins sooner = cooler and louder. Auto leaves the system in charge. */
+static const struct { const char *name; int c; } k_fan[] = {
+    {"Auto", NM_FAN_AUTO}, {"Quiet", 82}, {"Normal", 68}, {"Cool", 55}, {"Max", 45},
+};
+#define FAN_COUNT ((int)(sizeof(k_fan) / sizeof(k_fan[0])))
+static int fan_index(int fan) {
+    for (int i = 0; i < FAN_COUNT; ++i) if (k_fan[i].c == fan) return i;
+    return 0; /* Auto */
+}
+
+/* Themes tab rows: background scene selection. Standard is the current look. */
+static const char *const k_scene_names[NM_SCENE_COUNT] = {"Standard", "Anime Waifu", "Fireworks", "Snow"};
+static const char *const k_scene_desc[NM_SCENE_COUNT] = {
+    "The neon galaxy HUD - the original look.",
+    "Two neon idol girls rest on the sides, swaying gently.",
+    "Fireworks launch and burst across the background.",
+    "Snow drifts down softly behind the menu.",
+};
 const char *nm_tab_name(int tab) { return tab >= 0 && tab < NM_TAB_COUNT ? k_tab_names[tab] : "?"; }
 
 /* Reads the system values and adds a temperature sample to the graph. */
@@ -68,6 +91,7 @@ static void enter_tab(nm_hub *h, int tab) {
     if (h->tab == NM_TAB_NITRO) nc_app_embed_open(h->nitro);
     else if (h->tab == NM_TAB_MUSIC) (void)nm_music_rescan(h->music);
     else if (h->tab == NM_TAB_ELF) { (void)nm_elf_scan(&h->elf); h->next_elf_scan = nc_platform_now_ms() + ELF_SCAN_MS; }
+    else if (h->tab == NM_TAB_PROCS) { h->proc_count = nm_proc_list(h->procs, NM_PROC_MAX); h->proc_top = 0; h->next_proc_scan = nc_platform_now_ms() + PROC_SCAN_MS; }
     if (h->settings->last_tab != h->tab) { h->settings->last_tab = h->tab; h->settings_dirty = 1; }
     h->dirty = 1;
 }
@@ -309,6 +333,67 @@ static int elf_rescan(nm_hub *h) {
     return 1;
 }
 
+/* ---- Processes tab ---- */
+
+static void proc_follow_cursor(nm_hub *h) {
+    int *cursor = &h->cursor[NM_TAB_PROCS];
+    if (h->proc_count <= 0) { *cursor = 0; h->proc_top = 0; return; }
+    *cursor = wrap(*cursor, h->proc_count);
+    if (*cursor < h->proc_top) h->proc_top = *cursor;
+    if (*cursor >= h->proc_top + PROC_ROWS) h->proc_top = *cursor - PROC_ROWS + 1;
+    if (h->proc_top > 0 && h->proc_top + PROC_ROWS > h->proc_count)
+        h->proc_top = h->proc_count > PROC_ROWS ? h->proc_count - PROC_ROWS : 0;
+}
+
+/* Reads the process table again, keeping the cursor on the same pid if it is still there. */
+static int proc_rescan(nm_hub *h) {
+    int *cursor = &h->cursor[NM_TAB_PROCS];
+    const int pid = (*cursor < h->proc_count) ? h->procs[*cursor].pid : -1;
+    h->next_proc_scan = nc_platform_now_ms() + PROC_SCAN_MS;
+    h->proc_count = nm_proc_list(h->procs, NM_PROC_MAX);
+    if (pid >= 0) {
+        for (int i = 0; i < h->proc_count; ++i) if (h->procs[i].pid == pid) { *cursor = i; break; }
+    }
+    proc_follow_cursor(h);
+    return 1;
+}
+
+static void key_procs(nm_hub *h, int key) {
+    int *cursor = &h->cursor[NM_TAB_PROCS];
+    if (key == NC_KEY_UP || key == NC_KEY_DOWN) {
+        *cursor += key == NC_KEY_UP ? -1 : 1;
+        proc_follow_cursor(h);
+        h->confirm = 0;
+        return;
+    }
+    if (key == NC_KEY_CIRCLE) { if (h->confirm) h->confirm = 0; else close_menu(h); return; }
+    if (key == NC_KEY_TRIANGLE) {
+        (void)proc_rescan(h);
+        set_status(h, NC_STYLE_ACCENT, "%d process(es)", h->proc_count);
+        return;
+    }
+    if (key != NC_KEY_CROSS || *cursor >= h->proc_count) return;
+
+    nm_proc_entry *p = &h->procs[*cursor];
+    if (p->protected_) {
+        set_status(h, NC_STYLE_WARN, "%s is a system process and cannot be closed", p->name);
+        return;
+    }
+    if (!h->confirm || nc_platform_now_ms() > h->confirm_until) {
+        h->confirm = 1;
+        h->confirm_until = nc_platform_now_ms() + CONFIRM_MS;
+        set_status(h, NC_STYLE_WARN, "Press Cross again to close %s (pid %d)", p->name, p->pid);
+        return;
+    }
+    h->confirm = 0;
+    const int pid = p->pid;
+    char name[NM_PROC_NAME];
+    snprintf(name, sizeof(name), "%s", p->name);
+    if (nm_proc_kill(pid) == 0) set_status(h, NC_STYLE_ACCENT, "Closed %s", name);
+    else set_status(h, NC_STYLE_WARN, "Cannot close %s", name);
+    (void)proc_rescan(h);
+}
+
 static void key_elf(nm_hub *h, int key) {
     int *cursor = &h->cursor[NM_TAB_ELF];
     if (key == NC_KEY_UP || key == NC_KEY_DOWN) {
@@ -427,6 +512,42 @@ static void key_settings(nm_hub *h, int key) {
     nc_app_settings_changed(h->nitro);
 }
 
+/* System tab: the one control is the fan speed on row 0; the rest is read-only. */
+static void key_system(nm_hub *h, int key) {
+    if (key == NC_KEY_CIRCLE) { close_menu(h); return; }
+    int step = 0;
+    if (key == NC_KEY_RIGHT || key == NC_KEY_CROSS) step = 1;
+    else if (key == NC_KEY_LEFT) step = -1;
+    if (!step) return;
+    nm_settings *s = h->settings;
+    s->fan = k_fan[wrap(fan_index(s->fan) + step, FAN_COUNT)].c;
+    h->settings_dirty = 1;
+    set_status(h, NC_STYLE_ACCENT, s->fan == NM_FAN_AUTO ? "Fan: automatic" : "Fan ramps up at %d C", s->fan);
+}
+
+/* Themes tab: pick the animated background. The cursor walks the scene list; Cross
+ * (or Right) applies it; Left steps back. The renderer reads screen->scene. */
+static void key_themes(nm_hub *h, int key) {
+    int *cursor = &h->cursor[NM_TAB_THEMES];
+    nm_settings *s = h->settings;
+    if (key == NC_KEY_UP) { move_cursor(cursor, NM_SCENE_COUNT, -1); return; }
+    if (key == NC_KEY_DOWN) { move_cursor(cursor, NM_SCENE_COUNT, 1); return; }
+    if (key == NC_KEY_CIRCLE) { close_menu(h); return; }
+    int pick = -1;
+    if (key == NC_KEY_CROSS || key == NC_KEY_RIGHT) pick = *cursor;
+    else if (key == NC_KEY_LEFT) pick = wrap(s->scene - 1, NM_SCENE_COUNT);
+    if (pick < 0) return;
+    if (s->scene != pick) {
+        s->scene = pick;
+        *cursor = pick;
+        nm_settings_clamp(s);
+        h->settings_dirty = 1;
+        set_status(h, NC_STYLE_ACCENT, "Theme: %s", k_scene_names[pick]);
+    } else {
+        *cursor = pick;
+    }
+}
+
 /* ---- keys and time ---- */
 
 void nm_hub_key(nm_hub *h, int key) {
@@ -456,8 +577,10 @@ void nm_hub_key(nm_hub *h, int key) {
     case NM_TAB_FX: key_fx(h, key); break;
     case NM_TAB_MUSIC: key_music(h, key); break;
     case NM_TAB_ELF: key_elf(h, key); break;
-    case NM_TAB_SYSTEM: if (key == NC_KEY_CIRCLE) close_menu(h); break;
+    case NM_TAB_PROCS: key_procs(h, key); break;
+    case NM_TAB_SYSTEM: key_system(h, key); break;
     case NM_TAB_SETTINGS: key_settings(h, key); break;
+    case NM_TAB_THEMES: key_themes(h, key); break;
     case NM_TAB_CREDITS: if (key == NC_KEY_CIRCLE || key == NC_KEY_CROSS) close_menu(h); break;
     default: break;
     }
@@ -485,6 +608,7 @@ void nm_hub_tick(nm_hub *h) {
     }
     if (!h->visible) return;
     if (h->tab == NM_TAB_ELF && now >= h->next_elf_scan && elf_rescan(h)) h->dirty = 1;
+    if (h->tab == NM_TAB_PROCS && now >= h->next_proc_scan && proc_rescan(h)) h->dirty = 1;
 
     if (now >= h->next_check) {
         /* The game may have been closed or replaced while the menu is open. */
@@ -716,6 +840,34 @@ static void render_elf(nm_hub *h, nm_screen_v1 *screen) {
              running ? "stop" : "start");
 }
 
+static void render_procs(nm_hub *h, nm_screen_v1 *screen) {
+    char text[48];
+    snprintf(screen->title, sizeof(screen->title), "Processes");
+    screen->selected = 0xFF;
+    if (h->proc_count == 0) {
+        row(screen, 0, NC_STYLE_NORMAL, "No processes to show.", "", "");
+        screen->row_kind[0] = NM_ROW_TEXT;
+        row(screen, 2, NC_STYLE_DIM, "Open payloads and apps appear here.", "", "");
+        snprintf(screen->footer, sizeof(screen->footer), "Triangle: look again    L2/R2: tab    Circle: close");
+        return;
+    }
+    proc_follow_cursor(h);
+    for (int i = 0; i < PROC_ROWS && h->proc_top + i < h->proc_count; ++i) {
+        const nm_proc_entry *p = &h->procs[h->proc_top + i];
+        snprintf(text, sizeof(text), "pid %d", p->pid);
+        row(screen, i, p->protected_ ? NC_STYLE_DIM : NC_STYLE_NORMAL, p->name, text,
+            p->protected_ ? "system" : "");
+        screen->row_kind[i] = NM_ROW_ITEM;
+    }
+    screen->selected = (uint8_t)(h->cursor[NM_TAB_PROCS] - h->proc_top);
+    if (h->proc_count > PROC_ROWS) snprintf(text, sizeof(text), "%d of %d", h->cursor[NM_TAB_PROCS] + 1, h->proc_count);
+    else snprintf(text, sizeof(text), "%d process%s", h->proc_count, h->proc_count == 1 ? "" : "es");
+    row(screen, 10, NC_STYLE_DIM, text, "", "");
+    const nm_proc_entry *cur = &h->procs[h->cursor[NM_TAB_PROCS]];
+    snprintf(screen->footer, sizeof(screen->footer), "%s    Triangle: look again    L2/R2: tab    Circle: close",
+             cur->protected_ ? "Cross: (protected)" : "Cross: close process");
+}
+
 static void render_system(nm_hub *h, nm_screen_v1 *screen) {
     char text[64], mac[32];
     const nm_sysinfo *s = &h->sys;
@@ -726,33 +878,40 @@ static void render_system(nm_hub *h, nm_screen_v1 *screen) {
         snprintf(payload_fw, sizeof(payload_fw), "%d.%02d", h->nitro->client.firmware / 100, h->nitro->client.firmware % 100);
         firmware = payload_fw;
     }
-    row(screen, 0, NC_STYLE_NORMAL, "Firmware", firmware, "");
+    {
+        const int fan = h->settings->fan;
+        char fan_text[48];
+        if (fan == NM_FAN_AUTO) snprintf(fan_text, sizeof(fan_text), "Auto");
+        else snprintf(fan_text, sizeof(fan_text), "%s  (ramps at %d C)", k_fan[fan_index(fan)].name, fan);
+        row(screen, 0, NC_STYLE_NORMAL, "Fan speed", fan_text, "");
+        screen->row_kind[0] = NM_ROW_ITEM;
+    }
+    row(screen, 1, NC_STYLE_NORMAL, "Firmware", firmware, "");
     if (s->game_pid) snprintf(text, sizeof(text), "%s (pid %d)", s->title_id[0] ? s->title_id : "game", s->game_pid);
     else snprintf(text, sizeof(text), "none (home screen)");
-    row(screen, 1, NC_STYLE_NORMAL, "Running game", text, "");
+    row(screen, 2, NC_STYLE_NORMAL, "Running game", text, "");
     if (s->cpu_temp >= 0) snprintf(text, sizeof(text), "%d C", s->cpu_temp); else snprintf(text, sizeof(text), "unknown");
-    row(screen, 2, NC_STYLE_NORMAL, "CPU temperature", text, "");
+    row(screen, 3, NC_STYLE_NORMAL, "CPU temperature", text, "");
     if (s->soc_temp >= 0) snprintf(text, sizeof(text), "%d C", s->soc_temp); else snprintf(text, sizeof(text), "unknown");
-    row(screen, 3, NC_STYLE_NORMAL, "SoC temperature", text, "");
-    row(screen, 4, NC_STYLE_NORMAL, "IP address", s->ip[0] ? s->ip : "not connected", "");
+    row(screen, 4, NC_STYLE_NORMAL, "SoC temperature", text, "");
+    row(screen, 5, NC_STYLE_NORMAL, "IP address", s->ip[0] ? s->ip : "not connected", "");
     nm_mask_mac(s->mac, mac, sizeof(mac));
-    row(screen, 5, NC_STYLE_NORMAL, "MAC address", h->settings->hide_mac ? mac : (s->mac[0] ? s->mac : "unknown"), "");
+    row(screen, 6, NC_STYLE_NORMAL, "MAC address", h->settings->hide_mac ? mac : (s->mac[0] ? s->mac : "unknown"), "");
     if (s->data_free_mb >= 0) snprintf(text, sizeof(text), "%d.%d GB free", s->data_free_mb >> 10, (s->data_free_mb & 1023) * 10 >> 10);
     else snprintf(text, sizeof(text), "unknown");
-    row(screen, 6, NC_STYLE_NORMAL, "Storage (/data)", text, "");
-    row(screen, 7, NC_STYLE_NORMAL, "ps5debug-NG", nc_is_open(&h->nitro->client) ? "running" : "not running", "");
+    row(screen, 7, NC_STYLE_NORMAL, "Storage (/data)", text, "");
+    row(screen, 8, NC_STYLE_NORMAL, "ps5debug-NG", nc_is_open(&h->nitro->client) ? "running" : "not running", "");
     {
         struct timespec ts;
         long up = clock_gettime(CLOCK_MONOTONIC, &ts) == 0 ? (long)ts.tv_sec : -1;
         if (up >= 0) snprintf(text, sizeof(text), "%ldh %02ldm", up / 3600, up / 60 % 60);
         else snprintf(text, sizeof(text), "unknown");
-        row(screen, 8, NC_STYLE_NORMAL, "Uptime", text, "");
+        row(screen, 9, NC_STYLE_NORMAL, "Uptime", text, "");
     }
-    row(screen, 9, NC_STYLE_NORMAL, "Menu build", PLUGIN_VERSION " (" NM_BUILD_TAG ")", "");
-    row(screen, 10, NC_STYLE_NORMAL, "Running under", nm_hen_name(h->hen), "");
-    row(screen, 11, NC_STYLE_DIM, "Values refresh every two seconds", "", "");
-    screen->selected = 0xFF;
-    snprintf(screen->footer, sizeof(screen->footer), "L2/R2: tab    Circle: close");
+    row(screen, 10, NC_STYLE_NORMAL, "Menu build", PLUGIN_VERSION " (" NM_BUILD_TAG ")", "");
+    row(screen, 11, NC_STYLE_NORMAL, "Running under", nm_hen_name(h->hen), "");
+    screen->selected = 0; /* the fan row */
+    snprintf(screen->footer, sizeof(screen->footer), "Left/Right: fan speed    L2/R2: tab    Circle: close");
 }
 
 static void render_settings(nm_hub *h, nm_screen_v1 *screen) {
@@ -785,16 +944,33 @@ static void render_credits(nm_hub *h, nm_screen_v1 *screen) {
     (void)h;
     snprintf(screen->title, sizeof(screen->title), "Credits");
     row(screen, 0, NC_STYLE_ACCENT, PLUGIN_NAME " " PLUGIN_VERSION, "", "");
-    row(screen, 1, NC_STYLE_DIM, "All-in-one menu for PS5 consoles running OnionHEN or etaHEN", "", "");
-    row(screen, 3, NC_STYLE_NORMAL, "Holendersky", "assisting Claude", "");
-    row(screen, 4, NC_STYLE_NORMAL, "Claude (Anthropic)", "AI developer", "");
-    row(screen, 6, NC_STYLE_NORMAL, "OnionHEN and its plugin SDK", "plugin host, loader", "");
-    row(screen, 7, NC_STYLE_NORMAL, "Pharaoh2k", "ps5debug-NG", "");
-    row(screen, 8, NC_STYLE_NORMAL, "John Tornblom and contributors", "PS5 Payload SDK", "");
-    row(screen, 9, NC_STYLE_NORMAL, "lieff", "minimp3 (CC0)", "");
+    row(screen, 1, NC_STYLE_DIM, "All-in-one menu for PS5 - OnionHEN, etaHEN, nexHEN or kstuff only", "", "");
+    row(screen, 2, NC_STYLE_NORMAL, "Holendersky", "author, with Claude", "");
+    row(screen, 3, NC_STYLE_NORMAL, "OnionHEN / LightningMods", "plugin host, fan & kill code", "");
+    row(screen, 4, NC_STYLE_NORMAL, "John Tornblom", "PS5 Payload SDK, libonion_elfldr", "");
+    row(screen, 5, NC_STYLE_NORMAL, "Pharaoh2k", "ps5debug-NG", "");
+    row(screen, 6, NC_STYLE_NORMAL, "etaHEN and nexHEN teams", "HEN compatibility", "");
+    row(screen, 7, NC_STYLE_NORMAL, "lieff", "minimp3 (CC0)", "");
+    row(screen, 8, NC_STYLE_NORMAL, "FPKGEx, ps5-pkg-builder", "PKG homebrew method", "");
+    row(screen, 9, NC_STYLE_DIM, "Fan and process-kill adapted from OnionHEN's daemon.", "", "");
     row(screen, 11, NC_STYLE_DIM, "Use at your own risk. Not affiliated with Sony.", "", "");
     screen->selected = 0xFF;
     snprintf(screen->footer, sizeof(screen->footer), "L2/R2: tab    Circle: close");
+}
+
+static void render_themes(nm_hub *h, nm_screen_v1 *screen) {
+    const nm_settings *s = h->settings;
+    snprintf(screen->title, sizeof(screen->title), "Themes");
+    for (int i = 0; i < NM_SCENE_COUNT; ++i) {
+        row(screen, i, NC_STYLE_NORMAL, k_scene_names[i], s->scene == i ? "active" : "", "");
+        screen->row_kind[i] = NM_ROW_ITEM;
+    }
+    const int cur = h->cursor[NM_TAB_THEMES];
+    row(screen, NM_SCENE_COUNT + 1, NC_STYLE_DIM,
+        cur >= 0 && cur < NM_SCENE_COUNT ? k_scene_desc[cur] : "", "", "");
+    row(screen, NM_SCENE_COUNT + 2, NC_STYLE_DIM, "Backgrounds are animated and stay behind the menu.", "", "");
+    screen->selected = (uint8_t)cur;
+    snprintf(screen->footer, sizeof(screen->footer), "Cross: apply    Up/Down: move    L2/R2: tab    Circle: close");
 }
 
 /* The side column and the info panel: the same live values on every tab. */
@@ -879,6 +1055,7 @@ void nm_hub_render(nm_hub *h, nm_screen_v1 *screen) {
     screen->scale_pct = (uint8_t)h->settings->scale;
     screen->opacity_pct = (uint8_t)h->settings->opacity;
     memcpy(screen->theme, nm_themes[h->settings->theme].rgb, 3);
+    screen->scene = (uint8_t)h->settings->scene;
     for (int i = 0; i < NM_TAB_COUNT; ++i) snprintf(screen->tabs[i], NM_TAB_NAME, "%s", k_tab_names[i]);
 
     if (h->sys.game_pid) {
@@ -910,7 +1087,9 @@ void nm_hub_render(nm_hub *h, nm_screen_v1 *screen) {
     case NM_TAB_MUSIC: render_music(h, screen); break;
     case NM_TAB_ELF: render_elf(h, screen); break;
     case NM_TAB_SYSTEM: render_system(h, screen); break;
+    case NM_TAB_PROCS: render_procs(h, screen); break;
     case NM_TAB_SETTINGS: render_settings(h, screen); break;
+    case NM_TAB_THEMES: render_themes(h, screen); break;
     default: render_credits(h, screen); break;
     }
     /* the full name is shown only on the Main tab; other tabs keep their own title */

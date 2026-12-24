@@ -9,14 +9,16 @@ enum { NM_REPEAT_OFF, NM_REPEAT_ALL, NM_REPEAT_ONE, NM_REPEAT_SHUFFLE, NM_REPEAT
 #define NM_SCALE_MIN 70
 #define NM_SCALE_MAX 130
 #define NM_OPACITY_MIN 50
-#define NM_SETTINGS_VERSION 3
+#define NM_SETTINGS_VERSION 5
 
 typedef struct nm_theme { const char *name; uint8_t rgb[3]; } nm_theme;
 extern const nm_theme nm_themes[NM_THEME_COUNT];
 
 typedef struct nm_settings {
     nc_settings nc;  /* renderer, combo, pause, freeze_ms, skip_slow (Nitro Cheats) */
-    int theme;       /* index into nm_themes */
+    int theme;       /* index into nm_themes (accent colour) */
+    int scene;       /* NM_SCENE_* (nm_proto.h): animated background theme */
+    int fan;         /* fan threshold in Celsius, 0 = automatic (nm_fan.h) */
     int scale;       /* window size in percent */
     int opacity;     /* window background opacity in percent */
     int hide_mac;    /* show the MAC address as xx:xx:xx:**:**:** in this menu */

@@ -1,4 +1,5 @@
 #include "nm_settings.h"
+#include "nm_fan.h"
 #include "nm_proto.h"
 
 #include <stddef.h>
@@ -15,6 +16,8 @@ void nm_settings_defaults(nm_settings *s) {
     memset(s, 0, sizeof(*s));
     nc_settings_defaults(&s->nc);
     s->theme = 5;
+    s->scene = NM_SCENE_STANDARD;
+    s->fan = NM_FAN_AUTO;
     s->scale = 100;
     s->opacity = 90;
     s->hide_mac = 1;
@@ -28,6 +31,8 @@ void nm_settings_defaults(nm_settings *s) {
 void nm_settings_clamp(nm_settings *s) {
     nc_settings_clamp(&s->nc);
     if (s->theme < 0 || s->theme >= NM_THEME_COUNT) s->theme = 1;
+    if (s->scene < 0 || s->scene >= NM_SCENE_COUNT) s->scene = NM_SCENE_STANDARD;
+    if (s->fan != NM_FAN_AUTO && (s->fan < NM_FAN_MIN || s->fan > NM_FAN_MAX)) s->fan = NM_FAN_AUTO;
     if (s->scale < NM_SCALE_MIN) s->scale = NM_SCALE_MIN;
     if (s->scale > NM_SCALE_MAX) s->scale = NM_SCALE_MAX;
     if (s->opacity < NM_OPACITY_MIN) s->opacity = NM_OPACITY_MIN;
@@ -44,7 +49,8 @@ static const struct { const char *key; size_t offset; } k_fields[] = {
 #define NC(name) {#name, offsetof(nm_settings, nc) + offsetof(nc_settings, name)}
 #define NM(name) {#name, offsetof(nm_settings, name)}
     NC(renderer), NC(combo), NC(pause), NC(freeze_ms), NC(skip_slow),
-    NM(theme), NM(scale), NM(opacity), NM(hide_mac), NM(volume), NM(repeat), NM(last_tab), NM(home_mode), NM(version),
+    NM(theme), NM(scene), NM(fan), NM(scale), NM(opacity), NM(hide_mac), NM(volume), NM(repeat), NM(last_tab),
+    NM(home_mode), NM(version),
 #undef NC
 #undef NM
 };
@@ -75,6 +81,8 @@ int nm_settings_load(const char *path, nm_settings *s) {
         if (s->opacity == 95) s->opacity = 90;
     }
     if (s->version < 3 && s->last_tab >= 4) ++s->last_tab; /* 0.30: ELF Loader was put in after Music */
+    if (s->version < 4 && s->last_tab >= 7) ++s->last_tab; /* 0.45: Themes was put in before Credits */
+    if (s->version < 5 && s->last_tab >= 6) ++s->last_tab; /* 0.45: Processes was put in after System */
     s->version = NM_SETTINGS_VERSION;
     nm_settings_clamp(s);
     return 0;

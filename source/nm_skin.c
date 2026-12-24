@@ -10,6 +10,7 @@
  * it is drawn, compressed and written in bands of BAND_ROWS lines (under 1 MB).
  */
 #include "nm_skin.h"
+#include "nm_theme_data.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -241,6 +242,19 @@ static void icon(canvas *c, int id, float cx, float cy, float size, rgb col, rgb
         }
         arc(c, cx, cy, 26 * s, -3.15f, 3.15f, 11 * s, col, 1, spread, strength);
         disc(c, cx, cy, 8 * s, col2, 1, spread, strength);
+        break;
+    case NM_ICON_PROCS: /* a task list: bullets and lines */
+        L2(30, 28, 76, 28, 8); L2(30, 50, 76, 50, 8); L2(30, 72, 76, 72, 8);
+        disc(c, P(18, 28).x, P(18, 28).y, 6 * s, col, 1, spread, strength);
+        disc(c, P(18, 50).x, P(18, 50).y, 6 * s, col, 1, spread, strength);
+        disc(c, P(18, 72).x, P(18, 72).y, 6 * s, col, 1, spread, strength);
+        break;
+    case NM_ICON_THEMES: /* paint palette with blobs */
+        arc(c, cx, cy, 34 * s, -3.0f, 3.0f, 6 * s, col, 1, spread, strength);
+        disc(c, P(38, 40).x, P(38, 40).y, 7 * s, col2, 1, spread, strength);
+        disc(c, P(58, 32).x, P(58, 32).y, 7 * s, col2, 1, spread, strength);
+        disc(c, P(70, 52).x, P(70, 52).y, 7 * s, col2, 1, spread, strength);
+        disc(c, P(44, 66).x, P(44, 66).y, 7 * s, col, 1, spread, strength);
         break;
     default: { /* star */
         pt v[10];
@@ -516,6 +530,7 @@ static void draw_image(canvas *c, const palette *p, int i) {
     else if (i == NM_IMG_ON || i == NM_IMG_OFF) draw_switch(c, p, i == NM_IMG_ON);
     else if (i < NM_IMG_EMBLEM) draw_tab(c, p, i - NM_IMG_TAB);
     else if (i < NM_IMG_GAUGE) draw_emblem(c, p, i - NM_IMG_EMBLEM);
+    else if (i >= NM_IMG_SNOW_TL) { /* finished PNGs, written as data; nothing to draw */ }
     else draw_gauge(c, p, i - NM_IMG_GAUGE);
 }
 
@@ -592,7 +607,20 @@ static int save_image(const char *dir, const palette *p, int i) {
     snprintf(tmp, sizeof(tmp), "%s.tmp", path);
     FILE *f = fopen(tmp, "wb");
     if (!f) return -1;
-    int ok = write_image(f, p, i) == 0;
+    int ok;
+    const unsigned char *png = NULL;
+    unsigned int png_len = 0;
+    switch (i) {
+    case NM_IMG_SNOW_TL: png = nm_snow_tl_png; png_len = nm_snow_tl_png_len; break;
+    case NM_IMG_SNOW_TR: png = nm_snow_tr_png; png_len = nm_snow_tr_png_len; break;
+    case NM_IMG_SNOW_BL: png = nm_snow_bl_png; png_len = nm_snow_bl_png_len; break;
+    case NM_IMG_SNOW_BR: png = nm_snow_br_png; png_len = nm_snow_br_png_len; break;
+    case NM_IMG_WAIFU_L: png = nm_waifu_l_png; png_len = nm_waifu_l_png_len; break;
+    case NM_IMG_WAIFU_R: png = nm_waifu_r_png; png_len = nm_waifu_r_png_len; break;
+    default: break;
+    }
+    if (png) ok = fwrite(png, 1, png_len, f) == png_len; /* finished PNG, written as-is */
+    else ok = write_image(f, p, i) == 0;
     ok = fclose(f) == 0 && ok;
     (void)chmod(tmp, 0666);
     if (ok) ok = rename(tmp, path) == 0;
@@ -604,7 +632,7 @@ static int save_image(const char *dir, const palette *p, int i) {
 
 uint32_t nm_skin_id(const uint8_t theme[3], int opacity) {
     /* Bump the leading number when the artwork changes, so consoles redraw it. */
-    return 4u << 28 ^ (uint32_t)opacity << 24 ^ (uint32_t)theme[0] << 16 ^ (uint32_t)theme[1] << 8 ^ theme[2];
+    return 9u << 28 ^ (uint32_t)opacity << 24 ^ (uint32_t)theme[0] << 16 ^ (uint32_t)theme[1] << 8 ^ theme[2];
 }
 
 static void small_file(const char *dir, const char *name, char *out, size_t size) {

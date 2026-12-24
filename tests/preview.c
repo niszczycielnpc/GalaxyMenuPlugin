@@ -39,6 +39,9 @@ int main(int argc, char **argv) {
     nm_elf_root = root;
     settings.theme = atoi(argv[2]);
     settings.scale = atoi(argv[3]);
+    const int want_scene = argc > 5 ? atoi(argv[5]) : 0;
+    const float anim_t = argc > 6 ? (float)atof(argv[6]) : 0.0f;
+    settings.scene = want_scene;
     fx_settings_defaults(&fx);
     nc_app_init(&nitro, &settings.nc, argv[1]);
     nm_music_init(&music, argv[4], settings.volume, settings.repeat);
@@ -64,7 +67,7 @@ int main(int argc, char **argv) {
         snprintf(hub.sys.firmware, sizeof(hub.sys.firmware), "12.00");
         for (int i = 0; i < NM_HISTORY; ++i) hub.history[i] = (uint8_t)(52 + (i * 7 % 5) + i / 4);
         nm_hub_render(&hub, &screen);
-        nm_view_build(&screen, &live, 1920, 1080, 1, elems);
+        nm_view_build(&screen, &live, 1920, 1080, 1, anim_t, elems);
         printf("PAGE %d\n", tab);
         for (int i = 0; i < NM_EL_COUNT; ++i) {
             const nm_elem *e = &elems[i];

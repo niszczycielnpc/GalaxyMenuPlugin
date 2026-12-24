@@ -12,12 +12,13 @@
 #include "nc_app.h"
 #include "nm_elf.h"
 #include "nm_music.h"
+#include "nm_proc.h"
 #include "nm_proto.h"
 #include "nm_settings.h"
 #include "nm_sys.h"
 
-enum { NM_TAB_MAIN, NM_TAB_NITRO, NM_TAB_FX, NM_TAB_MUSIC, NM_TAB_ELF, NM_TAB_SYSTEM, NM_TAB_SETTINGS,
-       NM_TAB_CREDITS, NM_TAB_COUNT };
+enum { NM_TAB_MAIN, NM_TAB_NITRO, NM_TAB_FX, NM_TAB_MUSIC, NM_TAB_ELF, NM_TAB_SYSTEM, NM_TAB_PROCS,
+       NM_TAB_SETTINGS, NM_TAB_THEMES, NM_TAB_CREDITS, NM_TAB_COUNT };
 
 typedef struct nm_hub {
     nm_settings *settings;
@@ -34,6 +35,11 @@ typedef struct nm_hub {
     int elf_top;
     int audio_port; /* last one published */
     uint64_t next_elf_scan;
+
+    nm_proc_entry procs[NM_PROC_MAX]; /* Processes tab list */
+    int proc_count;
+    int proc_top; /* first process row shown */
+    uint64_t next_proc_scan;
 
     char status[128];
     int status_style;

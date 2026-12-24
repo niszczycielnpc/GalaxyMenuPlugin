@@ -8,17 +8,19 @@
  */
 #pragma once
 
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
 #include "nm_proto.h"
+#include "nm_theme_data.h" /* embedded corner artwork dimensions */
 
-#define NM_VIEW_TABS 8
+#define NM_VIEW_TABS 10
 #define NM_W 1420.0f
 #define NM_H 800.0f
 
-#define NM_TAB_W 170.0f
+#define NM_TAB_W 135.0f
 #define NM_TAB_H 56.0f
 #define NM_MAIN_X 0.0f
 #define NM_MAIN_Y 76.0f
@@ -49,13 +51,17 @@
 #define NM_HUD_W 120.0f
 #define NM_HUD_H 940.0f
 
-enum { NM_ICON_MAIN, NM_ICON_NITRO, NM_ICON_FX, NM_ICON_MUSIC, NM_ICON_ELF, NM_ICON_SYSTEM, NM_ICON_SETTINGS, NM_ICON_CREDITS };
+enum { NM_ICON_MAIN, NM_ICON_NITRO, NM_ICON_FX, NM_ICON_MUSIC, NM_ICON_ELF, NM_ICON_SYSTEM, NM_ICON_PROCS,
+       NM_ICON_SETTINGS, NM_ICON_THEMES, NM_ICON_CREDITS };
 
 /* Artwork files, in the order they are numbered. */
 enum { NM_IMG_BASE, NM_IMG_HUD_L, NM_IMG_HUD_R, NM_IMG_ROW, NM_IMG_ROW_SEL, NM_IMG_ON, NM_IMG_OFF, NM_IMG_TAB,
        NM_IMG_EMBLEM = NM_IMG_TAB + NM_VIEW_TABS,
        NM_IMG_GAUGE = NM_IMG_EMBLEM + NM_VIEW_TABS,
-       NM_IMG_COUNT = NM_IMG_GAUGE + NM_GAUGE_LEVELS + 1 };
+       /* Finished PNGs (not drawn): snow corners and waifu characters, placed in the screen corners. */
+       NM_IMG_SNOW_TL = NM_IMG_GAUGE + NM_GAUGE_LEVELS + 1,
+       NM_IMG_SNOW_TR, NM_IMG_SNOW_BL, NM_IMG_SNOW_BR, NM_IMG_WAIFU_L, NM_IMG_WAIFU_R,
+       NM_IMG_COUNT };
 
 static inline float nm_tab_x(int i) { return (float)i * (NM_TAB_W + (NM_W - NM_TAB_W * NM_VIEW_TABS) / (NM_VIEW_TABS - 1)); }
 static inline float nm_info_y(int section) { return section == 0 ? 112.0f : section == 1 ? 262.0f : 466.0f; }
@@ -70,6 +76,12 @@ static inline void nm_image_size(int image, float *w, float *h, float *margin) {
     else if (image == NM_IMG_ON || image == NM_IMG_OFF) { *w = NM_SWITCH_W; *h = NM_SWITCH_H; *margin = 12; }
     else if (image < NM_IMG_EMBLEM) { *w = NM_TAB_W; *h = NM_TAB_H; }
     else if (image < NM_IMG_GAUGE) { *w = *h = NM_EMBLEM; *margin = 0; }
+    else if (image == NM_IMG_SNOW_TL) { *w = NM_SNOW_TL_W; *h = NM_SNOW_TL_H; *margin = 0; }
+    else if (image == NM_IMG_SNOW_TR) { *w = NM_SNOW_TR_W; *h = NM_SNOW_TR_H; *margin = 0; }
+    else if (image == NM_IMG_SNOW_BL) { *w = NM_SNOW_BL_W; *h = NM_SNOW_BL_H; *margin = 0; }
+    else if (image == NM_IMG_SNOW_BR) { *w = NM_SNOW_BR_W; *h = NM_SNOW_BR_H; *margin = 0; }
+    else if (image == NM_IMG_WAIFU_L) { *w = NM_WAIFU_L_W; *h = NM_WAIFU_L_H; *margin = 0; }
+    else if (image == NM_IMG_WAIFU_R) { *w = NM_WAIFU_R_W; *h = NM_WAIFU_R_H; *margin = 0; }
     else { *w = *h = NM_GAUGE; *margin = 0; }
 }
 
@@ -92,6 +104,8 @@ typedef struct nm_elem {
     float font;       /* text size in pixels */
     char text[164];
 } nm_elem;
+
+#define NM_VIEW_PARTICLES 64 /* animated scene pool: snow flakes or firework sparks */
 
 enum {
     NM_EL_BACK0, NM_EL_BACK1, NM_EL_BACK2, /* plain backgrounds, only when images cannot be used */
@@ -117,7 +131,9 @@ enum {
     NM_EL_T_CPU = NM_EL_T_SIDE + NM_SIDE_LINES, NM_EL_T_SOC,
     NM_EL_T_INFO_TITLE,
     NM_EL_T_INFO = NM_EL_T_INFO_TITLE + 3,
-    NM_EL_COUNT = NM_EL_T_INFO + 9
+    NM_EL_PART = NM_EL_T_INFO + 9, /* particle pool, drawn in front so it shows over the window */
+    NM_EL_DECO = NM_EL_PART + NM_VIEW_PARTICLES, /* corner images: 4 snow corners, or 2 waifu (slots 0,1) */
+    NM_EL_COUNT = NM_EL_DECO + 4
 };
 
 typedef struct nm_frame { float x, y, k; } nm_frame; /* window origin and pixels per unit */
@@ -148,6 +164,13 @@ static inline void nm_put_image(nm_elem *e, const nm_frame *f, int image, int vi
     e->image = (uint8_t)image;
 }
 
+/* Places an image at exact screen pixels (no glow margin, no window transform). */
+static inline void nm_put_screen_image(nm_elem *e, int image, int visible, float x, float y, float w, float h) {
+    const nm_frame sf = {0, 0, 1};
+    nm_put(e, &sf, NM_E_IMAGE, visible, x, y, w, h, NULL, 255);
+    e->image = (uint8_t)image;
+}
+
 /* Text is centred vertically in a box of height h. */
 static inline void nm_put_text(nm_elem *e, const nm_frame *f, const char *text, float x, float y, float w, float h,
                                float size, const uint8_t *rgb) {
@@ -156,8 +179,111 @@ static inline void nm_put_text(nm_elem *e, const nm_frame *f, const char *text, 
     snprintf(e->text, sizeof(e->text), "%s", text);
 }
 
-/* Fills out[NM_EL_COUNT], in drawing order. images = 0: draw without artwork. */
-static inline void nm_view_build(const nm_screen_v1 *s, const nm_live_v1 *live, float W, float H, int images, nm_elem *out) {
+/* A cheap, stable pseudo-random value in [0, 1) for a particle seed. */
+static inline float nm_hash(int i) {
+    uint32_t x = (uint32_t)i * 2654435761u + 12345u;
+    x ^= x >> 15; x *= 2246822519u; x ^= x >> 13;
+    return (float)(x & 0xFFFFFFu) / (float)0x1000000;
+}
+
+/* The animated effect over the menu. Standard draws nothing (the slots stay hidden
+ * from the caller's memset). t is seconds since the renderer started. The particles
+ * sit in front of the window, in screen pixels; there is no background fill, so the
+ * menu and whatever is behind it show through between the flakes or sparks. */
+/* Places a finished corner image scaled so its height is `th` screen pixels, anchored to
+ * a screen corner (ax, ay in {0,1}: 0 = left/top, 1 = right/bottom), nudged by (dx, dy). */
+static inline void nm_put_corner(nm_elem *e, int image, int on, float W, float H, float th, float ax, float ay,
+                                 float dx, float dy) {
+    float iw, ih, m;
+    nm_image_size(image, &iw, &ih, &m);
+    const float h = th, w = th * (iw / ih);
+    const float x = ax * (W - w) + dx, y = ay * (H - h) + dy;
+    nm_put_screen_image(e, image, on, x, y, w, h);
+}
+
+static inline void nm_scene_build(const nm_screen_v1 *s, float W, float H, float t, int images, nm_elem *out) {
+    const int scene = s->scene;
+    if (scene == NM_SCENE_STANDARD) return;
+    const nm_frame sf = {0, 0, 1}; /* screen space */
+    uint8_t second[3];
+    nm_second_color(s->theme, second);
+    static const uint8_t white[3] = {240, 245, 255};
+    static const uint8_t ice[3] = {186, 214, 238}; /* snow flakes, readable over the dark menu */
+
+    if (scene == NM_SCENE_SNOW) {
+        for (int i = 0; i < NM_VIEW_PARTICLES; ++i) {
+            const float sx = nm_hash(i), sy = nm_hash(i + 1000), sp = 40.0f + nm_hash(i + 2000) * 70.0f;
+            const float size = 3.0f + (float)(i % 3);
+            float x = sx * W + sinf(t * 0.5f + sx * 6.2831853f) * 16.0f;
+            const float y = fmodf(sy * H + t * sp, H + 20.0f) - 10.0f;
+            x = fmodf(x + W, W);
+            nm_put(&out[NM_EL_PART + i], &sf, NM_E_PANEL, 1, x, y, size, size, ice, (uint8_t)(180 + (i % 4) * 18));
+        }
+        /* Frosty corner images frame the screen. */
+        const float ch = H * 0.26f;
+        nm_put_corner(&out[NM_EL_DECO + 0], NM_IMG_SNOW_TL, images, W, H, ch, 0.0f, 0.0f, 0, 0);
+        nm_put_corner(&out[NM_EL_DECO + 1], NM_IMG_SNOW_TR, images, W, H, ch, 1.0f, 0.0f, 0, 0);
+        nm_put_corner(&out[NM_EL_DECO + 2], NM_IMG_SNOW_BL, images, W, H, ch, 0.0f, 1.0f, 0, 0);
+        nm_put_corner(&out[NM_EL_DECO + 3], NM_IMG_SNOW_BR, images, W, H, ch, 1.0f, 1.0f, 0, 0);
+        return;
+    }
+
+    if (scene == NM_SCENE_FIREWORKS) {
+        const int shells = 8, per = NM_VIEW_PARTICLES / 8; /* 64 / 8 = 8 sparks each */
+        const float period = 2.0f, rise = 0.7f, life = 2.0f - 0.7f;
+        for (int sh = 0; sh < shells; ++sh) {
+            const float lt = fmodf(t + nm_hash(sh) * period, period);
+            const float cx = 0.12f * W + nm_hash(sh + 500) * 0.76f * W;
+            const float peak = 0.20f * H + nm_hash(sh + 900) * 0.34f * H;
+            const uint8_t *col = (sh % 3 == 0) ? s->theme : (sh % 3 == 1) ? second : white;
+            for (int j = 0; j < per; ++j) {
+                nm_elem *e = &out[NM_EL_PART + sh * per + j];
+                if (lt < rise) {
+                    const float frac = lt / rise;
+                    nm_put(e, &sf, NM_E_PANEL, j == 0, cx, H - frac * (H - peak), 3.0f, 6.0f, col, 210);
+                } else {
+                    const float bt = lt - rise;
+                    const float ang = (float)j / per * 6.2831853f + nm_hash(sh + j * 7) * 0.6f;
+                    const float spd = 120.0f + nm_hash(sh * 13 + j) * 120.0f;
+                    const float x = cx + cosf(ang) * spd * bt;
+                    const float y = peak + sinf(ang) * spd * bt + 70.0f * bt * bt; /* gravity */
+                    float fade = 1.0f - bt / life; if (fade < 0) fade = 0;
+                    const uint8_t a = (uint8_t)(fade * fade * 200.0f);
+                    const float sz = 4.0f + 3.0f * fade;
+                    nm_put(e, &sf, NM_E_PANEL, a > 8, x, y, sz, sz, col, a);
+                }
+            }
+        }
+    } else if (scene == NM_SCENE_WAIFU) {
+        /* Gentle drifting motes as ambiance; the characters themselves come as artwork. */
+        for (int i = 0; i < NM_VIEW_PARTICLES; ++i) {
+            const float sx = nm_hash(i), sy = nm_hash(i + 1000), sp = 8.0f + nm_hash(i + 2000) * 16.0f;
+            const float size = 2.0f + (float)(i % 3);
+            const float tw = 0.5f + 0.5f * sinf(t * 1.3f + (float)i);
+            float x = sx * W + sinf(t * 0.3f + sx * 6.2831853f) * 24.0f;
+            const float y = fmodf(sy * H - t * sp + H, H);
+            x = fmodf(x + W, W);
+            nm_put(&out[NM_EL_PART + i], &sf, NM_E_PANEL, 1, x, y, size, size, (i % 2) ? s->theme : second,
+                   (uint8_t)(60 + tw * 120.0f));
+        }
+        /* The two characters rest in the bottom corners. They are kept inside the side
+         * margins (the space either side of the window) so they never cover the text. */
+        const float margin = nm_view_frame(s, W, H).x;
+        float wmax = margin - 12.0f; if (wmax < 70.0f) wmax = 70.0f;
+        const float swayL = sinf(t * 0.8f) * 6.0f, swayR = sinf(t * 0.8f + 1.3f) * 6.0f;
+        float lw, lh, rw, rh, m;
+        nm_image_size(NM_IMG_WAIFU_L, &lw, &lh, &m); lw = wmax; lh = lw * (NM_WAIFU_L_H / (float)NM_WAIFU_L_W);
+        if (lh > H * 0.82f) { lh = H * 0.82f; lw = lh * (NM_WAIFU_L_W / (float)NM_WAIFU_L_H); }
+        nm_image_size(NM_IMG_WAIFU_R, &rw, &rh, &m); rw = wmax; rh = rw * (NM_WAIFU_R_H / (float)NM_WAIFU_R_W);
+        if (rh > H * 0.82f) { rh = H * 0.82f; rw = rh * (NM_WAIFU_R_W / (float)NM_WAIFU_R_H); }
+        nm_put_screen_image(&out[NM_EL_DECO + 0], NM_IMG_WAIFU_L, images, swayL, H - lh, lw, lh);
+        nm_put_screen_image(&out[NM_EL_DECO + 1], NM_IMG_WAIFU_R, images, W - rw + swayR, H - rh, rw, rh);
+    }
+}
+
+/* Fills out[NM_EL_COUNT], in drawing order. images = 0: draw without artwork.
+ * t is seconds since start, used only by the animated background scenes. */
+static inline void nm_view_build(const nm_screen_v1 *s, const nm_live_v1 *live, float W, float H, int images, float t, nm_elem *out) {
     const nm_frame frame = nm_view_frame(s, W, H);
     const nm_frame *f = &frame;
     static const uint8_t white[3] = {240, 244, 250}, dim[3] = {146, 160, 178}, warn[3] = {255, 160, 80};
@@ -167,6 +293,8 @@ static inline void nm_view_build(const nm_screen_v1 *s, const nm_live_v1 *live, 
     for (int i = 0; i < 3; ++i) accent[i] = (uint8_t)(s->theme[i] + (255 - s->theme[i]) / 5); /* readable as text */
     const uint8_t *const styles[4] = {white, dim, accent, warn};
     memset(out, 0, sizeof(*out) * NM_EL_COUNT);
+
+    nm_scene_build(s, W, H, t, images, out);
 
     const int through = 100 - s->opacity_pct; /* squared: the PS5 blends in linear light (see nm_skin.c) */
     const uint8_t back = (uint8_t)(255 - through * through * 255 / 10000);
@@ -195,7 +323,7 @@ static inline void nm_view_build(const nm_screen_v1 *s, const nm_live_v1 *live, 
             name[c] = (char)(ch >= 'a' && ch <= 'z' ? ch - 'a' + 'A' : ch);
             name[c + 1] = '\0';
         }
-        nm_put_text(&out[NM_EL_T_TAB + i], f, name, nm_tab_x(i) + 42, 0, NM_TAB_W - 44, NM_TAB_H, 16, on ? white : dim);
+        nm_put_text(&out[NM_EL_T_TAB + i], f, name, nm_tab_x(i) + 34, 0, NM_TAB_W - 38, NM_TAB_H, 13, on ? white : dim);
     }
 
     nm_put_text(&out[NM_EL_T_TITLE], f, s->title, NM_ROW_X, 84, 780, 34, 25, white);

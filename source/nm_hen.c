@@ -33,6 +33,13 @@ int nm_hen_etahen_running(void) {
 
 int nm_hen_onion_running(void) { return onion_find_pid_substr("nionHEN") > 0 || onion_find_pid_substr("nionhen") > 0; }
 
+/* nexHEN is built on etaHEN and keeps etaHEN's markers too, so nm_hen_etahen_running() also sees it;
+ * this tells the two apart for the log and so the right Toolbox markers are checked. */
+int nm_hen_nexhen_running(void) {
+    return access("/system_tmp/nexHEN", F_OK) == 0 || access("/system_tmp/nexhen", F_OK) == 0 ||
+           onion_find_pid_substr("nexHEN") > 0 || onion_find_pid_substr("nexhen") > 0 || onion_find_pid_substr("nexHen") > 0;
+}
+
 long nm_hen_etahen_age(int shellui_pid) {
     const pid_t pids[2] = {etahen_pid(), shellui_pid};
     long age = -1;
@@ -86,7 +93,8 @@ void nm_hen_log_processes(void) {
 int nm_hen_etahen_toolbox_up(int shellui_pid) {
     /* Builds made from OnionHEN's source leave a file with the pid, as OnionHEN does. */
     static const char *const markers[] = {"/system_tmp/etahen/ready/toolbox", "/system_tmp/etaHEN/ready/toolbox",
-                                          "/system_tmp/hen/ready/toolbox", "/system_tmp/onionhen/ready/toolbox"};
+                                          "/system_tmp/hen/ready/toolbox",    "/system_tmp/onionhen/ready/toolbox",
+                                          "/system_tmp/nexhen/ready/toolbox", "/system_tmp/nexHEN/ready/toolbox"};
     for (size_t i = 0; i < sizeof(markers) / sizeof(markers[0]); ++i) {
         FILE *f = fopen(markers[i], "r");
         if (!f) continue;

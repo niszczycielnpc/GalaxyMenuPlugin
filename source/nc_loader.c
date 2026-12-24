@@ -24,9 +24,10 @@
  * folder: an ELF there is already loaded at boot. */
 int nc_loader_ports[2] = {ONION_ELFLDR_PORT, ELFLDR_PORT};
 const char *nc_loader_dirs[] = {
-    "/data/OnionHEN/nitro", "/data/OnionHEN/payloads", "/data/OnionHEN", "/data",
-    "/data/payloads",       "/data/etaHEN/payloads",   "/mnt/usb0",      "/mnt/usb0/payloads",
-    "/mnt/usb1",            NULL};
+    "/data/GalaxyMenu/nitro",  "/data/GalaxyMenu",        "/data/OnionHEN/nitro", "/data/OnionHEN/plugins",
+    "/data/OnionHEN/payloads", "/data/etaHEN/payloads",   "/data/nexHEN/payloads", "/data/OnionHEN",
+    "/data",                   "/data/payloads",          "/mnt/usb0",            "/mnt/usb0/payloads",
+    "/mnt/usb1",               NULL};
 
 static int looks_like_ps5debug(const char *name) {
     static const char prefix[] = "ps5debug";

@@ -6,7 +6,7 @@ cmake_minimum_required(VERSION 3.20)
 project(galaxymenu C CXX ASM)
 
 set(ONION_PLUGIN_ID GLXY00001)
-set(ONION_PLUGIN_VERSION 0.36)
+set(ONION_PLUGIN_VERSION 0.45)
 set(ONION_PLUGIN_NAME "Holendersky's galaxy menu")
 
 get_filename_component(GALAXYMENU_DIR "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
@@ -32,7 +32,7 @@ set(_src "${GALAXYMENU_DIR}/source")
 set(_sdk_runtime "${ONIONHEN_PLUGIN_SDK_SOURCE}/runtime")
 add_executable(galaxymenu
 	"${_src}/main.c" "${_src}/plugin_descriptor.c"
-	"${_src}/nm_hub.c" "${_src}/nm_elf.c" "${_src}/nm_skin.c" "${_src}/nm_sys.c" "${_src}/nm_music.c" "${_src}/nm_audio.c"
+	"${_src}/nm_hub.c" "${_src}/nm_elf.c" "${_src}/nm_fan.c" "${_src}/nm_proc.c" "${_src}/nm_skin.c" "${_src}/nm_theme_data.c" "${_src}/nm_sys.c" "${_src}/nm_music.c" "${_src}/nm_audio.c"
 	"${_src}/nm_session.c" "${_src}/nm_hen.c" "${_src}/nm_settings.c" "${_src}/nm_inject.c"
 	"${_src}/nc_client.c" "${_src}/nc_values.c" "${_src}/nc_scan.c" "${_src}/nc_freeze.c"
 	"${_src}/nc_loader.c" "${_src}/nc_menu.c" "${_src}/nc_ui.c" "${_src}/nc_settings.c"

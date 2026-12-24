@@ -12,9 +12,12 @@
 #include "nc_proto.h"
 
 #define NM_SCREEN_MAGIC 0x4353494Du /* "MICS" */
-#define NM_SCREEN_VERSION 5u
+#define NM_SCREEN_VERSION 6u
+
+/* Background theme selected on the Themes tab. Standard is the current look, untouched. */
+enum { NM_SCENE_STANDARD = 0, NM_SCENE_WAIFU, NM_SCENE_FIREWORKS, NM_SCENE_SNOW, NM_SCENE_COUNT };
 #define NM_SKIN_NONE 0xffffffffu
-#define NM_TABS 8
+#define NM_TABS 10
 #define NM_TAB_NAME 16
 #define NM_EQ_BANDS 14
 #define NM_HISTORY 30    /* temperature samples in the graph */
@@ -38,6 +41,7 @@ typedef struct nm_screen_v1 {
     uint8_t opacity_pct;   /* window background opacity, 50..100 */
     uint8_t theme[3];      /* accent colour r, g, b */
     uint8_t hen;           /* NM_HEN_* (nm_hen.h) */
+    uint8_t scene;         /* NM_SCENE_*: background theme (standard, waifu, fireworks, snow) */
     uint8_t home_mode;     /* NM_HOME_*: what the combo does on the home screen */
     uint8_t home_search;   /* bumped to look for the home screen layer again */
     uint8_t volume;        /* music volume, percent */

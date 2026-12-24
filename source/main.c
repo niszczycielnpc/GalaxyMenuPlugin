@@ -30,6 +30,7 @@
 #include "nc_app.h"
 #include "nc_ui.h"
 #include "nm_elf.h"
+#include "nm_fan.h"
 #include "nm_hen.h"
 #include "nm_hub.h"
 #include "nm_inject.h"
@@ -298,7 +299,7 @@ static void poll_renderer(plugin_app *app) {
     if (result == NM_INJECT_GUARD_TRIPPED) {
         /* The system UI restarted right after we loaded into it: stop trying. */
         app->settings.nc.renderer = 0;
-        if (app->hen == NM_HEN_ETAHEN) { /* nowhere to switch it on again there, so only until the next start */
+        if (nm_hen_chains_like_etahen(app->hen)) { /* nowhere to switch it on again there, so only until the next start */
             nm_hub_settings_changed(&g_hub);
             send_notification(app, "Holendersky's galaxy menu: stopped (system UI restarted). Start the plugin again to retry.");
             return;
@@ -320,32 +321,34 @@ static void poll_renderer(plugin_app *app) {
 
 /* etaHEN has no plugin service: nothing to sign in to, only a few things to set differently. */
 static onion_status start_under_etahen(plugin_app *app) {
-    app->hen = NM_HEN_ETAHEN;
-    g_hub.hen = NM_HEN_ETAHEN;
+    const int hen = nm_hen_nexhen_running() ? NM_HEN_NEXHEN : NM_HEN_ETAHEN;
+    app->hen = hen;
+    g_hub.hen = hen;
     nm_elf_port = 0; /* OnionHEN's loader; here the one on 9021 does it */
     nc_loader_ports[0] = 9021;
     nc_loader_ports[1] = 9020;
     /* The switch for this is on OnionHEN's Toolbox page; do not get stuck without it. */
     app->settings.nc.renderer = 1;
-    nc_platform_log("[%s] no OnionHEN here, %s\n", PLUGIN_ID,
-                    nm_hen_etahen_running() ? "etaHEN is running" : "no known etaHEN process either; trying anyway");
+    nc_platform_log("[%s] no OnionHEN here, %s running\n", PLUGIN_ID,
+                    nm_hen_etahen_running() || nm_hen_nexhen_running() ? nm_hen_name(hen) : "no known etaHEN/nexHEN process either; trying anyway");
     nm_hen_log_processes();
     send_notification(app, "Holendersky's galaxy menu " PLUGIN_VERSION " started. It can take a minute until it is ready.");
     return ONION_OK;
 }
 
 /* No HEN at all: no plugin service, no Toolbox, and no existing hooks to chain onto -
- * the renderer installs its own. A plain ELF loader on 9021 started us. */
+ * A plain ELF loader on 9021 started us, but hooking the system UI needs a HEN's kernel access. */
 static onion_status start_standalone(plugin_app *app) {
     app->hen = NM_HEN_NONE;
     g_hub.hen = NM_HEN_NONE;
     nm_elf_port = 0;
     nc_loader_ports[0] = 9021;
     nc_loader_ports[1] = 9020;
-    app->settings.nc.renderer = 1;
-    nc_platform_log("[%s] no HEN running; the plugin installs its own hooks\n", PLUGIN_ID);
+    app->settings.nc.renderer = 1; /* the renderer hooks through kstuff's userland mprotect (HV bypass) */
+    nc_platform_log("[%s] no HEN running; the renderer uses kstuff's HV mprotect to hook the system UI\n", PLUGIN_ID);
     nm_hen_log_processes();
-    send_notification(app, "Holendersky's galaxy menu " PLUGIN_VERSION " started without a HEN. It can take a minute until it is ready.");
+    send_notification(app, "Holendersky's galaxy menu " PLUGIN_VERSION
+                           " started without a HEN. Give it a moment, then hold the combo.");
     return ONION_OK;
 }
 
@@ -357,10 +360,11 @@ static onion_status start_plugin(plugin_app *app) {
         if (status == ONION_OK) break;
         /* An OnionHEN that is still starting has its socket there before it answers. */
         const int no_service = access(ONION_PLUGIN_IPC_SOCKET_PATH, F_OK) != 0;
-        etahen_seen = no_service && nm_hen_etahen_running() ? etahen_seen + 1 : 0;
+        const int etahen_like = nm_hen_etahen_running() || nm_hen_nexhen_running();
+        etahen_seen = no_service && etahen_like ? etahen_seen + 1 : 0;
         no_onion = no_service && !nm_hen_onion_running() ? no_onion + 1 : 0;
         if (etahen_seen >= ETAHEN_SEEN) return start_under_etahen(app);
-        if (no_onion >= NO_ONION) return nm_hen_etahen_running() ? start_under_etahen(app) : start_standalone(app);
+        if (no_onion >= NO_ONION) return etahen_like ? start_under_etahen(app) : start_standalone(app);
         if (attempt < CONNECT_ATTEMPTS) usleep(CONNECT_RETRY_US);
     }
     if (status != ONION_OK) {
@@ -396,13 +400,27 @@ static void stop_plugin(plugin_app *app) {
     if (app->client_initialized) nm_session_close(&app->session, &app->client);
 }
 
+#define FAN_TICKS (2000 / (LOOP_US / 1000)) /* re-apply the fan threshold every ~2 s */
+
 static int run_event_loop(plugin_app *app) {
     int inject_ticks = INJECT_POLL_TICKS; /* check right away on start */
-    int ui_ticks = 0, live_ticks = 0;
+    int ui_ticks = 0, live_ticks = 0, fan_ticks = 0, last_fan = -999;
     while (running) {
         step("menu");
         if (app->settings.nc.renderer) poll_input(app);
         nm_hub_tick(&g_hub);
+
+        /* Hold the chosen fan threshold: the system reasserts its own every few
+         * seconds, so a manual value has to be written again on a timer. Auto is
+         * applied once (as the system's own value) and then left alone. */
+        if (app->settings.fan != last_fan) {
+            nm_fan_write(app->settings.fan == NM_FAN_AUTO ? NM_FAN_SYSTEM_AUTO : app->settings.fan);
+            last_fan = app->settings.fan;
+            fan_ticks = 0;
+        } else if (app->settings.fan != NM_FAN_AUTO && ++fan_ticks >= FAN_TICKS) {
+            fan_ticks = 0;
+            nm_fan_write(app->settings.fan);
+        }
         update_skin(app);
         step("window");
 
@@ -459,9 +477,10 @@ int main(void) {
     memset(&app, 0, sizeof(app));
 
     nm_settings_defaults(&app.settings);
-    (void)mkdir("/data/OnionHEN", 0777);
-    (void)mkdir("/data/OnionHEN/plugins", 0777); /* the settings live here, under etaHEN too */
-    (void)nm_settings_load(PLUGIN_SETTINGS_PATH, &app.settings);
+    (void)mkdir(NM_SHARED_DIR, 0777); /* everything galaxy menu writes lives here now */
+    (void)chmod(NM_SHARED_DIR, 0777);
+    if (nm_settings_load(PLUGIN_SETTINGS_PATH, &app.settings) != 0)
+        (void)nm_settings_load(NM_LEGACY_SETTINGS_PATH, &app.settings); /* migrate pre-0.45 settings */
     fx_settings_defaults(&app.fx);
     app.fx.enabled = 0; /* effects stay off until the user switches them on */
     (void)fx_settings_load(NM_FX_SETTINGS_PATH, &app.fx);
