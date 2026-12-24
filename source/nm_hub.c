@@ -1,5 +1,6 @@
 #include <time.h>
 #include "nm_hub.h"
+#include "nm_hen.h"
 
 #include <stdarg.h>
 #include <stddef.h>
@@ -351,6 +352,12 @@ static const char *const k_combo_names[NC_COMBO_COUNT] = {
 
 static const char *const k_home_names[NM_HOME_COUNT] = {"Toolbox page", "This menu", "Off"};
 
+/* etaHEN has no pages for plugins, so there the combo can only open this menu. */
+static int home_mode(const nm_hub *h) {
+    const int mode = h->settings->home_mode;
+    return h->hen == NM_HEN_ETAHEN && mode == NM_HOME_TOOLBOX ? NM_HOME_WINDOW : mode;
+}
+
 static void key_settings(nm_hub *h, int key) {
     int *cursor = &h->cursor[NM_TAB_SETTINGS];
     nm_settings *s = h->settings;
@@ -372,7 +379,10 @@ static void key_settings(nm_hub *h, int key) {
         if (s->nc.combo == NC_COMBO_OFF) s->nc.combo = step > 0 ? NC_COMBO_L1_R1_TOUCHPAD : NC_COMBO_L3_R3;
         break;
     }
-    case SET_HOME: s->home_mode = wrap(s->home_mode + step, NM_HOME_COUNT); break;
+    case SET_HOME:
+        s->home_mode = wrap(home_mode(h) + step, NM_HOME_COUNT);
+        if (h->hen == NM_HEN_ETAHEN && s->home_mode == NM_HOME_TOOLBOX) s->home_mode = wrap(s->home_mode + step, NM_HOME_COUNT);
+        break;
     case SET_FREEZE:
         s->nc.pause = !s->nc.pause;
         if (s->nc.pause) freeze_game(h); else unfreeze_game(h);
@@ -681,7 +691,7 @@ static void render_elf(nm_hub *h, nm_screen_v1 *screen) {
         row(screen, 2, NC_STYLE_DIM, "Console: copy .elf files over FTP to", "", "");
         row(screen, 3, NC_STYLE_DIM, "    " NM_ELF_DIR, "", "");
         row(screen, 5, NC_STYLE_DIM, "USB drive: put them in the main folder, or in", "", "");
-        row(screen, 6, NC_STYLE_DIM, "    elf,  payloads  or  OnionHEN/payloads", "", "");
+        row(screen, 6, NC_STYLE_DIM, "    elf,  payloads,  OnionHEN/payloads  or  etaHEN/payloads", "", "");
         row(screen, 8, NC_STYLE_DIM, "New files show up here by themselves.", "", "");
         snprintf(screen->footer, sizeof(screen->footer), "Triangle: look again    L2/R2: tab    Circle: close");
         return;
@@ -739,6 +749,7 @@ static void render_system(nm_hub *h, nm_screen_v1 *screen) {
         row(screen, 8, NC_STYLE_NORMAL, "Uptime", text, "");
     }
     row(screen, 9, NC_STYLE_NORMAL, "Menu build", PLUGIN_VERSION " (" NM_BUILD_TAG ")", "");
+    row(screen, 10, NC_STYLE_NORMAL, "Running under", nm_hen_name(h->hen), "");
     row(screen, 11, NC_STYLE_DIM, "Values refresh every two seconds", "", "");
     screen->selected = 0xFF;
     snprintf(screen->footer, sizeof(screen->footer), "L2/R2: tab    Circle: close");
@@ -756,7 +767,7 @@ static void render_settings(nm_hub *h, nm_screen_v1 *screen) {
     row(screen, SET_OPACITY, NC_STYLE_NORMAL, "Window opacity", text, "");
     slider(screen, SET_OPACITY, (s->opacity - NM_OPACITY_MIN) * 100 / (100 - NM_OPACITY_MIN));
     row(screen, SET_COMBO, NC_STYLE_NORMAL, "Button combo", k_combo_names[s->nc.combo], "");
-    row(screen, SET_HOME, NC_STYLE_NORMAL, "Combo on the home screen opens", k_home_names[s->home_mode], "");
+    row(screen, SET_HOME, NC_STYLE_NORMAL, "Combo on the home screen opens", k_home_names[home_mode(h)], "");
     screen->row_kind[SET_HOME] = NM_ROW_ITEM;
     row(screen, SET_FREEZE, NC_STYLE_NORMAL, "Freeze the game while this menu is open", on_off(s->nc.pause), "");
     snprintf(text, sizeof(text), "%d ms", s->nc.freeze_ms);
@@ -774,7 +785,7 @@ static void render_credits(nm_hub *h, nm_screen_v1 *screen) {
     (void)h;
     snprintf(screen->title, sizeof(screen->title), "Credits");
     row(screen, 0, NC_STYLE_ACCENT, PLUGIN_NAME " " PLUGIN_VERSION, "", "");
-    row(screen, 1, NC_STYLE_DIM, "All-in-one menu for PS5 consoles running OnionHEN", "", "");
+    row(screen, 1, NC_STYLE_DIM, "All-in-one menu for PS5 consoles running OnionHEN or etaHEN", "", "");
     row(screen, 3, NC_STYLE_NORMAL, "Holendersky", "assisting Claude", "");
     row(screen, 4, NC_STYLE_NORMAL, "Claude (Anthropic)", "AI developer", "");
     row(screen, 6, NC_STYLE_NORMAL, "OnionHEN and its plugin SDK", "plugin host, loader", "");
@@ -857,7 +868,8 @@ void nm_hub_render(nm_hub *h, nm_screen_v1 *screen) {
     screen->audio_port = (uint32_t)nm_audio_port;
     screen->home_search = (uint8_t)h->home_search;
     screen->combo = (uint8_t)h->settings->nc.combo;
-    screen->home_mode = (uint8_t)h->settings->home_mode;
+    screen->home_mode = (uint8_t)home_mode(h);
+    screen->hen = (uint8_t)h->hen;
     screen->visible = (uint8_t)(h->visible && h->settings->nc.renderer);
     screen->selected = 0xFF;
     if (!screen->visible) return;

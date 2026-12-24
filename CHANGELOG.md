@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.35 - 2026-12-24
+
+### New
+- **etaHEN support, experimental**: put `GLXY00001.elf` in `/data/etaHEN/payloads/`; the menu loads from there. It waits
+  for the etaHEN Toolbox and uses its hooks. Tested on firmware 12.00. For etaHEN 2.5B there is also `GLXY00001.plugin`
+  (not tested).
+- The ELF Loader tab also looks in etaHEN's payload folders.
+- The System tab shows which HEN the menu runs under.
+
+### Changed
+- Starting the menu a second time ends the older one first.
+- Without OnionHEN the log lists the running programs, to see which HEN it is.
+
 ## 0.32 - 2026-12-23
 
 The first public version since 0.11. The builds in between were only tested by the author.

@@ -185,7 +185,10 @@ onion_status nm_session_open(nm_session *s, onion_client *client, const char *pa
     const onion_status old_status = try_format(s, client, path, descriptor, 1);
     if (old_status == ONION_OK) return ONION_OK;
     const onion_status new_status = try_format(s, client, path, descriptor, 0);
-    if (new_status != ONION_OK) {
+    static onion_status told_old = ONION_OK, told_new = ONION_OK;
+    if (new_status != ONION_OK && (old_status != told_old || new_status != told_new)) { /* tried four times a second */
+        told_old = old_status;
+        told_new = new_status;
         nc_platform_log("sign-in: old format: %s, new format: %s\n", onion_status_string(old_status),
                         onion_status_string(new_status));
     }

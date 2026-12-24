@@ -1,5 +1,5 @@
 /*
- * Holendersky's galaxy menu - OnionHEN plugin.
+ * Holendersky's galaxy menu - plugin for OnionHEN and etaHEN.
  *
  * This process owns everything: the tab logic (nm_hub.c), the Nitro Cheats
  * scanner (nc_*.c), the screen effects settings, the music player and the
@@ -29,6 +29,8 @@
 #include "fx_state.h"
 #include "nc_app.h"
 #include "nc_ui.h"
+#include "nm_elf.h"
+#include "nm_hen.h"
 #include "nm_hub.h"
 #include "nm_inject.h"
 #include "nm_music.h"
@@ -40,6 +42,8 @@
 
 #define CONNECT_ATTEMPTS 480
 #define CONNECT_RETRY_US (250 * 1000)
+#define NO_ONION 60 /* ... and this many without a trace of OnionHEN: some HEN like etaHEN */
+#define ETAHEN_SEEN 8 /* this many looks in a row: etaHEN is there and OnionHEN is not */
 #define LOOP_US (16 * 1000)
 #define UI_POLL_TICKS 6       /* Toolbox events every ~100 ms */
 #define INJECT_POLL_TICKS 125 /* every ~2 s */
@@ -63,6 +67,7 @@ typedef struct plugin_app {
     nm_settings settings;
     fx_settings fx;
     int client_initialized;
+    int hen; /* NM_HEN_* */
     nm_screen_v1 screen;
     uint32_t input_session;
     uint32_t input_count;
@@ -287,16 +292,23 @@ static void commit_fx(plugin_app *app) {
 
 static void poll_renderer(plugin_app *app) {
     char detail[160];
-    const nm_inject_result result = nm_inject_poll(detail, sizeof(detail));
+    const nm_inject_result result = nm_inject_poll(app->hen, detail, sizeof(detail));
     if (result == NM_INJECT_NOTHING) return;
     nc_platform_log("[%s] renderer: %s\n", PLUGIN_ID, detail);
     if (result == NM_INJECT_GUARD_TRIPPED) {
         /* The system UI restarted right after we loaded into it: stop trying. */
         app->settings.nc.renderer = 0;
+        if (app->hen == NM_HEN_ETAHEN) { /* nowhere to switch it on again there, so only until the next start */
+            nm_hub_settings_changed(&g_hub);
+            send_notification(app, "Holendersky's galaxy menu: stopped (system UI restarted). Start the plugin again to retry.");
+            return;
+        }
         save_settings(app);
         nm_hub_settings_changed(&g_hub);
         nc_ui_sync(&app->services, app->ui_handle, &app->settings.nc);
         send_notification(app, "Holendersky's galaxy menu: switched off (system UI restarted). Switch it on again in the Toolbox.");
+    } else if (result == NM_INJECT_NO_TOOLBOX) {
+        send_notification(app, "Holendersky's galaxy menu is waiting: it needs the etaHEN Toolbox. Switch the Toolbox on and the menu follows by itself.");
     } else if (result == NM_INJECT_LOADED && !app->hint_shown && app->settings.nc.combo != NC_COMBO_OFF &&
                strstr(detail, "hooked")) {
         char text[128];
@@ -306,14 +318,39 @@ static void poll_renderer(plugin_app *app) {
     }
 }
 
+/* etaHEN has no plugin service: nothing to sign in to, only a few things to set differently. */
+static onion_status start_under_etahen(plugin_app *app) {
+    app->hen = NM_HEN_ETAHEN;
+    g_hub.hen = NM_HEN_ETAHEN;
+    nm_elf_port = 0; /* OnionHEN's loader; here the one on 9021 does it */
+    nc_loader_ports[0] = 9021;
+    nc_loader_ports[1] = 9020;
+    /* The switch for this is on OnionHEN's Toolbox page; do not get stuck without it. */
+    app->settings.nc.renderer = 1;
+    nc_platform_log("[%s] no OnionHEN here, %s\n", PLUGIN_ID,
+                    nm_hen_etahen_running() ? "etaHEN is running" : "no known etaHEN process either; trying anyway");
+    nm_hen_log_processes();
+    send_notification(app, "Holendersky's galaxy menu " PLUGIN_VERSION " started. It can take a minute until it is ready.");
+    return ONION_OK;
+}
+
 static onion_status start_plugin(plugin_app *app) {
     onion_status status = ONION_E_IO;
+    int etahen_seen = 0, no_onion = 0;
     for (int attempt = 1; attempt <= CONNECT_ATTEMPTS && running; ++attempt) {
         status = nm_session_open(&app->session, &app->client, ONION_PLUGIN_IPC_SOCKET_PATH, &onion_plugin_descriptor);
         if (status == ONION_OK) break;
+        /* An OnionHEN that is still starting has its socket there before it answers. */
+        const int no_service = access(ONION_PLUGIN_IPC_SOCKET_PATH, F_OK) != 0;
+        etahen_seen = no_service && nm_hen_etahen_running() ? etahen_seen + 1 : 0;
+        no_onion = no_service && !nm_hen_onion_running() ? no_onion + 1 : 0;
+        if (etahen_seen >= ETAHEN_SEEN || no_onion >= NO_ONION) return start_under_etahen(app);
         if (attempt < CONNECT_ATTEMPTS) usleep(CONNECT_RETRY_US);
     }
-    if (status != ONION_OK) return status;
+    if (status != ONION_OK) {
+        send_notification(app, "Holendersky's galaxy menu: OnionHEN does not answer.");
+        return status;
+    }
     app->client_initialized = 1;
     nc_platform_log("[%s] signed in to OnionHEN (%s plugin protocol)\n", PLUGIN_ID,
                     app->session.old_format ? "pre-1.0.0-beta2" : "1.0.0-beta2");
@@ -375,7 +412,7 @@ static int run_event_loop(plugin_app *app) {
             poll_renderer(app);
         }
 
-        if (++ui_ticks >= UI_POLL_TICKS) {
+        if (app->client_initialized && ++ui_ticks >= UI_POLL_TICKS) {
             ui_ticks = 0;
             step("Toolbox page");
             onion_ui_event_v1 event;
@@ -406,6 +443,8 @@ int main(void) {
     memset(&app, 0, sizeof(app));
 
     nm_settings_defaults(&app.settings);
+    (void)mkdir("/data/OnionHEN", 0777);
+    (void)mkdir("/data/OnionHEN/plugins", 0777); /* the settings live here, under etaHEN too */
     (void)nm_settings_load(PLUGIN_SETTINGS_PATH, &app.settings);
     fx_settings_defaults(&app.fx);
     app.fx.enabled = 0; /* effects stay off until the user switches them on */
@@ -415,11 +454,11 @@ int main(void) {
     signal(SIGINT, request_stop);
     signal(SIGTERM, request_stop);
     signal(SIGPIPE, SIG_IGN);
-    (void)syscall(SYS_thr_set_name, -1, "galaxymenu.elf");
 
     nc_platform_log("[%s] starting %s %s\n", PLUGIN_ID, PLUGIN_NAME, PLUGIN_VERSION);
+    nm_hen_end_older_menus("galaxymenu.elf"); /* before taking that name ourselves */
+    (void)syscall(SYS_thr_set_name, -1, "galaxymenu.elf");
     watch_for_crashes();
-    (void)mkdir("/data/OnionHEN", 0777);
     (void)mkdir(NC_SHARED_DIR, 0777);
     (void)chmod(NC_SHARED_DIR, 0777);
     (void)mkdir(NM_SHARED_DIR, 0777);
@@ -444,7 +483,7 @@ int main(void) {
     app.screen.sequence = (uint32_t)time(NULL);
 
     /* Sign in first: whatever goes wrong with the window later, the Toolbox page is there. */
-    step("sign in to OnionHEN");
+    step("sign in");
     const onion_status status = start_plugin(&app);
     int exit_code = 1;
     if (status == ONION_OK) {

@@ -22,6 +22,7 @@
 
 #include "nm_audio.h"
 #include "nm_hub.h"
+#include "nm_hen.h"
 #include "nm_player.h"
 #include "nm_skin.h"
 #include "nm_view.h"
@@ -77,6 +78,7 @@ static void *loader(void *arg) {
         size_t n = 0;
         while (n < sizeof(loader_line) - 1 && read(fd, loader_line + n, 1) == 1 && loader_line[n] != '\n') ++n;
         loader_line[n] = '\0';
+        if (loader_line[0] == '\x7f') { char rest[4096]; while (read(fd, rest, sizeof(rest)) > 0) {} }
         char answer[64] = "ERR spawn failed\n";
         if (!loader_refuses) {
             loader_child = fork();
@@ -517,6 +519,27 @@ int main(int argc, char **argv) {
         key(NC_KEY_CROSS);
         wait_launch();
         CHECK(strstr(render()->status, "OnionHEN plugin") && !loader_line[0], "OnionHEN plugins are refused");
+        {
+            /* Under etaHEN nobody understands "file:": the file itself goes to the plain loader. */
+            const int ports[2] = {nc_loader_ports[0], nc_loader_ports[1]}, onion_port = nm_elf_port;
+            nm_elf_port = 0;
+            nc_loader_ports[0] = nc_loader_ports[1] = 1; /* nobody there */
+            loader_line[0] = '\0';
+            CHECK(select_row("auto"), "found the autostart file");
+            key(NC_KEY_CROSS);
+            wait_launch();
+            CHECK(strstr(render()->status, "No ELF loader") && !loader_line[0], "no loader at all is reported");
+            nc_loader_ports[0] = onion_port;
+            key(NC_KEY_CROSS);
+            wait_launch();
+            CHECK(strncmp(loader_line, "\x7f" "ELF", 4) == 0, "the plain loader gets the file itself");
+            CHECK(strcmp(render()->rows[1].c1, "started") == 0, "started, without a pid");
+            kill(loader_child, SIGKILL);
+            nm_elf_port = onion_port;
+            nc_loader_ports[0] = ports[0];
+            nc_loader_ports[1] = ports[1];
+            hub.elf.files[1].state = NM_ELF_IDLE;
+        }
         loader_refuses = 1;
         CHECK(select_row("auto"), "found the autostart file");
         key(NC_KEY_CROSS);
@@ -574,6 +597,20 @@ int main(int argc, char **argv) {
         settings.scale = 100;
         to_tab(NM_TAB_SETTINGS);
         const int search = render()->home_search;
+        settings.home_mode = NM_HOME_TOOLBOX;
+        CHECK(render()->home_mode == NM_HOME_TOOLBOX && has_row("Toolbox page"), "OnionHEN: the combo can open the Toolbox page");
+        hub.hen = NM_HEN_ETAHEN;
+        CHECK(render()->home_mode == NM_HOME_WINDOW && has_row("This menu") && screen.hen == NM_HEN_ETAHEN, "etaHEN: it opens the menu instead");
+        CHECK(select_row("Combo on the home"), "found the row");
+        int toolbox = 0;
+        for (int i = 0; i < 6; ++i) { key(i < 3 ? NC_KEY_RIGHT : NC_KEY_LEFT); toolbox += settings.home_mode == NM_HOME_TOOLBOX || has_row("Toolbox page"); }
+        CHECK(toolbox == 0, "etaHEN: the Toolbox page is not offered");
+        to_tab(NM_TAB_SYSTEM);
+        render();
+        CHECK(has_row("etaHEN"), "the System tab names the HEN");
+        hub.hen = NM_HEN_ONION;
+        settings.home_mode = NM_HOME_WINDOW;
+        to_tab(NM_TAB_SETTINGS);
         CHECK(select_row("set up the display"), "found the home screen setup row");
         key(NC_KEY_CROSS);
         CHECK(render()->home_search != search, "asks the renderer to look for the layer again");

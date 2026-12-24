@@ -10,9 +10,9 @@
  * and reports pad presses back through input.bin. All menu logic lives in the
  * plugin process.
  *
- * Loaded with the same remote ELF loader OnionHEN uses for its Toolbox. All
+ * Loaded with the same remote ELF loader the HENs use for their Toolbox. All
  * Mono/PUI work happens on the ShellUI UI thread: this module chains onto
- * OnionHEN's detour of PUI Application.Update (it swaps the jump target and
+ * OnionHEN's or etaHEN's detour of PUI Application.Update (it swaps the jump target and
  * calls the previous one first) instead of patching the code again.
  */
 #include <cstdarg>
@@ -34,6 +34,7 @@ extern "C" {
 }
 
 #include "fx_state.h"
+#include "nm_hen.h"
 #include "nm_player.h"
 #include "nm_proto.h"
 #include "nm_view.h"
@@ -134,6 +135,7 @@ volatile bool g_armed;
 
 bool g_quiet; /* mutes setup retries in the log */
 bool g_home_front;       /* the home screen (not a game) is in front */
+int g_hen;               /* NM_HEN_*, from screen.bin */
 bool g_toolbox_req;      /* open the plugin's Toolbox page on the next tick */
 bool g_retiring, g_retired; /* a newer renderer build took over */
 MonoImage *g_legacy;     /* Sce.Vsh.ShellUI.Legacy.dll (Settings / Toolbox pages) */
@@ -1134,6 +1136,7 @@ const char *class_name(MonoObject *obj) {
 }
 
 void open_toolbox_page() {
+  if (g_hen == NM_HEN_ETAHEN) { logf("toolbox: etaHEN has no page for this plugin"); return; }
   static int logs;
   const bool log = logs < 30;
   if (log) ++logs;
@@ -1553,12 +1556,40 @@ bool resolve_ui(bool quiet) {
 struct alignas(16) Block16 { uint64_t low, high; };
 
 /*
- * OnionHEN's detour is `jmp [rip+0]` followed by the 8-byte target, written at
+ * Other ways to write a detour: a jump through a pointer elsewhere, `mov rax, target; jmp rax`,
+ * or a short jump to one of these. Returns where the target is stored, 0 when it is none of them.
+ */
+uint64_t find_target_slot(uint64_t address) {
+  constexpr uint64_t kPage = 0x4000;
+  for (int hops = 0; hops < 4; ++hops) {
+    /* System code can be execute-only; make it readable first. */
+    const uint64_t first = address & ~(kPage - 1), last = (address + 15) & ~(kPage - 1);
+    if (kernel_mprotect(getpid(), first, last - first + kPage, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) return 0;
+    uint8_t code[16];
+    memcpy(code, reinterpret_cast<const void *>(address), sizeof(code));
+    int32_t offset;
+    if (code[0] == 0xff && code[1] == 0x25) {
+      memcpy(&offset, code + 2, sizeof(offset));
+      return address + 6 + static_cast<int64_t>(offset);
+    }
+    if (code[0] == 0x48 && code[1] == 0xb8 && code[10] == 0xff && code[11] == 0xe0) return address + 2;
+    if (code[0] == 0x49 && code[1] == 0xbb && code[10] == 0x41 && code[11] == 0xff && code[12] == 0xe3) return address + 2;
+    if (code[0] != 0xe9) return 0;
+    memcpy(&offset, code + 1, sizeof(offset));
+    address += 5 + static_cast<int64_t>(offset);
+  }
+  return 0;
+}
+
+/*
+ * The detour OnionHEN and etaHEN place is `jmp [rip+0]` followed by the 8-byte target, written at
  * a 16-byte aligned method entry. Swap only that target, atomically, and keep
  * the old one as our "original". Refuse anything that does not look like it.
  * Other modules that chain the same way (ScreenFX) stack up cleanly.
+ * etaHEN writes its jump in several steps instead of all at once: `seen` makes sure the same
+ * target was there a second ago, so a half-written one is never taken for real.
  */
-bool chain_hook(const char *label, MonoMethod *method, uint64_t mine, uint64_t *original, bool quiet) {
+bool chain_hook(const char *label, MonoMethod *method, uint64_t mine, uint64_t *original, uint64_t *seen, bool quiet) {
   const uint64_t address = method ? mono_compile_method(method) : 0;
   if (!address || (address & 15) != 0) { if (!quiet) logf("hook: bad %s address %#lx", label, address); return false; }
 
@@ -1573,14 +1604,26 @@ bool chain_hook(const char *label, MonoMethod *method, uint64_t mine, uint64_t *
   memcpy(current, reinterpret_cast<const void *>(address), sizeof(current));
   static const uint8_t kJump[6] = {0xff, 0x25, 0, 0, 0, 0};
   if (memcmp(current, kJump, sizeof(kJump)) != 0) {
+    const uint64_t slot = g_hen == NM_HEN_ETAHEN ? find_target_slot(address) : 0;
+    uint64_t target_now = 0;
+    if (slot) memcpy(&target_now, reinterpret_cast<const void *>(slot), sizeof(target_now));
+    if (target_now) {
+      if (*seen != target_now) { *seen = target_now; return false; }
+      *original = target_now;
+      const bool swapped = __sync_bool_compare_and_swap(reinterpret_cast<uint64_t *>(slot), target_now, mine);
+      logf("hook: %s=%#lx (%02x %02x) slot=%#lx previous=%#lx mine=%#lx %s", label, address, current[0], current[1], slot,
+           target_now, mine, swapped ? "chained" : "changed under us, not installed");
+      return swapped;
+    }
     if (!quiet) {
-      logf("hook: %s is not detoured by OnionHEN yet (%02x %02x %02x %02x %02x %02x)", label, current[0],
+      logf("hook: %s is not detoured by %s yet (%02x %02x %02x %02x %02x %02x)", label, nm_hen_name(g_hen), current[0],
            current[1], current[2], current[3], current[4], current[5]);
     }
     return false;
   }
   uint64_t previous;
   memcpy(&previous, current + 6, sizeof(previous));
+  if (g_hen == NM_HEN_ETAHEN && *seen != previous) { *seen = previous; return false; }
   *original = previous; /* must be in place before the first call arrives */
 
   uint8_t wanted[16];
@@ -1601,18 +1644,20 @@ bool chain_hook(const char *label, MonoMethod *method, uint64_t mine, uint64_t *
 }
 
 bool chain_update_hook(MonoImage *pui, bool quiet) {
+  static uint64_t seen;
   MonoClass *application = mono_class_from_name(pui, "Sce.PlayStation.PUI", "Application");
   return chain_hook("Update", application ? mono_class_get_method_from_name(application, "Update", 0) : nullptr,
-                    reinterpret_cast<uint64_t>(&update_hook), reinterpret_cast<uint64_t *>(&g_prev_update), quiet);
+                    reinterpret_cast<uint64_t>(&update_hook), reinterpret_cast<uint64_t *>(&g_prev_update), &seen, quiet);
 }
 
 /* Without this one the menu still works, but the home screen moves along underneath. */
 bool chain_input_hook(bool quiet) {
+  static uint64_t seen;
   MonoImage *core = open_image("Sce.PlayStation.Core.dll");
   MonoClass *pad = core ? mono_class_from_name(core, "Sce.PlayStation.Core.Input", "GamePad") : nullptr;
   if (!pad) { if (!quiet) logf("hook: GamePad class not found"); return false; }
   return chain_hook("GamePad.GetData", mono_class_get_method_from_name(pad, "GetData", 1),
-                   reinterpret_cast<uint64_t>(&get_data_hook), reinterpret_cast<uint64_t *>(&g_prev_get_data), quiet);
+                   reinterpret_cast<uint64_t>(&get_data_hook), reinterpret_cast<uint64_t *>(&g_prev_get_data), &seen, quiet);
 }
 
 /* ---- sound: plays what the plugin decodes (nm_audio.h says why it happens here) ---- */
@@ -1682,9 +1727,18 @@ int main() {
   /* Right after console start the Game scene or OnionHEN's frame hook may not
    * exist yet, so keep trying for two minutes (as ScreenFX does). Only the
    * first and the last failure are logged. */
+  /* With etaHEN the Toolbox can be switched on hours later: there it waits as long as it takes,
+   * unless a newer build of the plugin turns up. */
   constexpr int kAttempts = 120;
+  {
+    static nm_screen_v1 first;
+    if (read_screen(&first)) g_hen = first.hen;
+  }
+  const bool patient = g_hen == NM_HEN_ETAHEN;
+  logf("init: running under %s", nm_hen_name(g_hen));
+  if (patient) onion_ready_signal_pid(NM_WAIT_NAME, pid);
   bool have_ui = false, hooked = false;
-  for (int attempt = 1; ok && attempt <= kAttempts && !hooked; ++attempt) {
+  for (int attempt = 1; ok && (patient || attempt <= kAttempts) && !hooked; ++attempt) {
     const bool quiet = attempt != 1 && attempt != kAttempts;
     if (!have_ui) have_ui = resolve_ui(quiet);
     if (have_ui) {
@@ -1694,7 +1748,11 @@ int main() {
       if (!hooked) g_armed = false;
     }
     if (hooked) logf("init: hooked on attempt %d", attempt);
-    else sleep(1);
+    else {
+      sleep(attempt <= kAttempts ? 1 : 3);
+      if (patient) check_retire();
+      if (g_retiring) break;
+    }
   }
   ok = ok && hooked;
   /* Tells the plugin this ShellUI instance already has a renderer. The marker lives on

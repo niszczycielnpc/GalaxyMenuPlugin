@@ -6,7 +6,7 @@ cmake_minimum_required(VERSION 3.20)
 project(galaxymenu C CXX ASM)
 
 set(ONION_PLUGIN_ID GLXY00001)
-set(ONION_PLUGIN_VERSION 0.32)
+set(ONION_PLUGIN_VERSION 0.35)
 set(ONION_PLUGIN_NAME "Holendersky's galaxy menu")
 
 get_filename_component(GALAXYMENU_DIR "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
@@ -33,7 +33,7 @@ set(_sdk_runtime "${ONIONHEN_PLUGIN_SDK_SOURCE}/runtime")
 add_executable(galaxymenu
 	"${_src}/main.c" "${_src}/plugin_descriptor.c"
 	"${_src}/nm_hub.c" "${_src}/nm_elf.c" "${_src}/nm_skin.c" "${_src}/nm_sys.c" "${_src}/nm_music.c" "${_src}/nm_audio.c"
-	"${_src}/nm_session.c" "${_src}/nm_settings.c" "${_src}/nm_inject.c"
+	"${_src}/nm_session.c" "${_src}/nm_hen.c" "${_src}/nm_settings.c" "${_src}/nm_inject.c"
 	"${_src}/nc_client.c" "${_src}/nc_values.c" "${_src}/nc_scan.c" "${_src}/nc_freeze.c"
 	"${_src}/nc_loader.c" "${_src}/nc_menu.c" "${_src}/nc_ui.c" "${_src}/nc_settings.c"
 	"${_src}/fx_settings.c" "${_src}/fx_state.c"
@@ -68,5 +68,8 @@ add_custom_command(TARGET galaxymenu POST_BUILD
 	COMMAND "${Python3_EXECUTABLE}" "${ONIONHEN_PLUGIN_SDK_SOURCE}/tools/inspect_plugin.py"
 		$<TARGET_FILE:galaxymenu> --expect-id ${ONION_PLUGIN_ID}
 		--expect-version ${ONION_PLUGIN_VERSION} --quiet
+	COMMAND "${Python3_EXECUTABLE}" "${GALAXYMENU_DIR}/tools/make_etahen_plugin.py"
+		$<TARGET_FILE:galaxymenu> "${ONIONHEN_OUT_BIN}/${ONION_PLUGIN_ID}.plugin"
+		${ONION_PLUGIN_ID} ${ONION_PLUGIN_VERSION}
 	COMMENT "Stripping and validating ${ONION_PLUGIN_ID}.elf"
 	VERBATIM)

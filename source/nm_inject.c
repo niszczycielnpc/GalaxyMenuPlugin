@@ -11,6 +11,8 @@
 #include <onion/proc_query.h>
 #include <onion/ready.h>
 
+#include "nc_app.h"
+#include "nm_hen.h"
 #include "nm_proto.h"
 #include "plugin_config.h"
 
@@ -37,6 +39,10 @@ __asm__(
 #define RETRY_SECONDS 10
 /* The renderer keeps retrying its own setup for two minutes (console start). */
 #define READY_TIMEOUT_SECONDS 150
+/* etaHEN ends the system UI when loading its Toolbox fails or takes over 15 s, so stay out of
+ * its way. If its Toolbox does not show up in this time it is switched off; then it is safe to
+ * load, and the renderer waits inside until somebody switches it on. */
+#define ETAHEN_GRACE_SECONDS 60
 
 static pid_t g_done_pid;      /* ShellUI instance we are finished with */
 static pid_t g_target_pid;    /* ShellUI instance we are working on */
@@ -44,9 +50,11 @@ static pid_t g_waiting_pid;   /* instance already reported as waiting */
 static int g_attempts;        /* loads tried into g_target_pid */
 static time_t g_next_attempt; /* earliest time for the next load */
 static time_t g_ready_since;  /* loaded; waiting for the renderer's marker */
+static time_t g_seen_at;      /* when g_target_pid was first seen */
+static bool g_told_no_toolbox;
 static time_t g_loaded_at;    /* last successful load, for the crash guard */
 
-nm_inject_result nm_inject_poll(char *detail, size_t detail_size) {
+nm_inject_result nm_inject_poll(int hen, char *detail, size_t detail_size) {
     const pid_t shellui = onion_find_pid("SceShellUI");
     if (shellui <= 0 || shellui == g_done_pid) return NM_INJECT_NOTHING;
     const time_t now = time(NULL);
@@ -75,11 +83,24 @@ nm_inject_result nm_inject_poll(char *detail, size_t detail_size) {
         g_attempts = 0;
         g_next_attempt = 0;
         g_ready_since = 0;
+        g_seen_at = now;
+        g_told_no_toolbox = false;
+        if (hen == NM_HEN_ETAHEN && onion_ready_matches_pid(NM_WAIT_NAME, shellui)) {
+            g_ready_since = now; /* loaded by an earlier start of the plugin and still waiting */
+            snprintf(detail, detail_size, "already in ShellUI pid %d, waiting for etaHEN", (int)shellui);
+            return NM_INJECT_LOADED;
+        }
     }
 
     if (g_ready_since != 0) {
         const bool nodir = onion_ready_matches_pid(NM_READY_NAME "_nodir", shellui);
         if (!nodir && now - g_ready_since < READY_TIMEOUT_SECONDS) return NM_INJECT_NOTHING;
+        if (!nodir && hen == NM_HEN_ETAHEN) { /* its Toolbox can be switched on at any time */
+            if (g_told_no_toolbox) return NM_INJECT_NOTHING;
+            g_told_no_toolbox = true;
+            snprintf(detail, detail_size, "still waiting for the etaHEN Toolbox; check renderer.log");
+            return NM_INJECT_NO_TOOLBOX;
+        }
         g_done_pid = shellui;
         g_ready_since = 0;
         snprintf(detail, detail_size, "%s",
@@ -88,12 +109,15 @@ nm_inject_result nm_inject_poll(char *detail, size_t detail_size) {
         return NM_INJECT_FAILED;
     }
 
-    /* The renderer chains onto OnionHEN's frame hook, so that must exist first. */
-    if (!onion_ready_matches_pid(ONION_READY_TOOLBOX, shellui)) {
+    /* The renderer chains onto the HEN's frame hook, so that must exist first. */
+    const bool toolbox = hen == NM_HEN_ETAHEN
+                             ? now - g_seen_at >= ETAHEN_GRACE_SECONDS || nm_hen_etahen_age(shellui) >= ETAHEN_GRACE_SECONDS || nm_hen_etahen_toolbox_up(shellui)
+                             : onion_ready_matches_pid(ONION_READY_TOOLBOX, shellui);
+    if (!toolbox) {
         if (g_waiting_pid == shellui) return NM_INJECT_NOTHING;
         g_waiting_pid = shellui;
-        snprintf(detail, detail_size, "waiting for the OnionHEN Toolbox in ShellUI pid %d",
-                 (int)shellui);
+        snprintf(detail, detail_size, "waiting for the %s Toolbox in ShellUI pid %d",
+                 nm_hen_name(hen), (int)shellui);
         return NM_INJECT_WAITING;
     }
     if (now < g_next_attempt) return NM_INJECT_NOTHING;
@@ -107,6 +131,7 @@ nm_inject_result nm_inject_poll(char *detail, size_t detail_size) {
     }
     memcpy(copy, nm_renderer_elf_start, size);
     ++g_attempts;
+    nc_platform_log("renderer: loading into ShellUI pid %d...\n", (int)shellui); /* should this never return, the log says so */
     const bool ok = inject_toolbox((int)shellui, copy);
     free(copy);
 

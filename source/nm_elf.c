@@ -30,10 +30,12 @@ int nm_elf_port = 9020;
 static const struct { const char *dir, *source; int usb; } k_folders[] = {
     {NM_ELF_DIR, "Console", 0},
     {"/data/OnionHEN/payloads", "Autostart", 0},
+    {"/data/etaHEN/payloads", "etaHEN", 0},
     {"/mnt/usb%d", NULL, 1},
     {"/mnt/usb%d/elf", NULL, 1},
     {"/mnt/usb%d/payloads", NULL, 1},
     {"/mnt/usb%d/OnionHEN/payloads", NULL, 1},
+    {"/mnt/usb%d/etaHEN/payloads", NULL, 1},
 };
 #define FOLDERS (int)(sizeof(k_folders) / sizeof(k_folders[0]))
 #define USB_DRIVES 4
@@ -198,6 +200,7 @@ static int send_all(int fd, const char *data, size_t size) {
 /* OnionHEN's loader takes "file:/path" and answers "OK <pid>" once the program runs.
  * Returns the pid, -1 with a reason, or -2 when nobody is listening. */
 static int start_by_path(const char *path, char *error, size_t size) {
+    if (nm_elf_port <= 0) return -2;
     struct sockaddr_in address;
     memset(&address, 0, sizeof(address));
     address.sin_family = AF_INET;

@@ -25,6 +25,7 @@ typedef struct nm_hub {
     fx_settings *fx;
     nm_music *music;
 
+    int hen; /* NM_HEN_*, set once it is known */
     int visible;
     int tab;
     int cursor[NM_TAB_COUNT];

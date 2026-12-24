@@ -106,7 +106,7 @@ int nc_loader_send(const char *path, char *err, size_t err_size) {
     int rc = send_to_port(nc_loader_ports[0], data, (size_t)size);
     if (rc == -1) rc = send_to_port(nc_loader_ports[1], data, (size_t)size);
     free(data);
-    if (rc == -1) snprintf(err, err_size, "No ELF loader is listening on port 9020 or 9021");
+    if (rc == -1) snprintf(err, err_size, "No ELF loader is running (port 9021). Start one from your HEN first");
     else if (rc != 0) snprintf(err, err_size, "The ELF loader closed the connection");
     return rc;
 }

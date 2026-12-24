@@ -36,7 +36,8 @@ typedef struct nm_screen_v1 {
     uint8_t tab_selected;
     uint8_t scale_pct;     /* window size, 70..130 */
     uint8_t opacity_pct;   /* window background opacity, 50..100 */
-    uint8_t theme[4];      /* accent colour r, g, b, unused */
+    uint8_t theme[3];      /* accent colour r, g, b */
+    uint8_t hen;           /* NM_HEN_* (nm_hen.h) */
     uint8_t home_mode;     /* NM_HOME_*: what the combo does on the home screen */
     uint8_t home_search;   /* bumped to look for the home screen layer again */
     uint8_t volume;        /* music volume, percent */
@@ -82,4 +83,6 @@ enum { NM_HOME_TOOLBOX = 0, /* open the plugin's Toolbox page (works on the home
  * The build tag is part of the name, so a new plugin build loads its own renderer
  * without a console restart; the old renderer retires when renderer.want changes. */
 #define NM_READY_NAME "galaxymenu_r_" NM_BUILD_TAG
+/* Same, with "_wait" added: a renderer is loaded and waits for the HEN's hooks. */
+#define NM_WAIT_NAME NM_READY_NAME "_wait"
 #define NM_WANT_FILE "renderer.want"

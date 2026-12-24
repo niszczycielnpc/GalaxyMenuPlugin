@@ -1,6 +1,6 @@
 /*
  * ELF Loader tab: finds .elf files on the console and on USB drives, starts them
- * through OnionHEN's own ELF loader and keeps track of which ones are running.
+ * through OnionHEN's own ELF loader (or whatever listens on port 9021) and keeps track of which ones are running.
  */
 #pragma once
 
@@ -48,4 +48,4 @@ void nm_elf_shutdown(nm_elf *e);
 
 /* The host tests point these somewhere else. */
 extern const char *nm_elf_root; /* put in front of every folder */
-extern int nm_elf_port;         /* OnionHEN's loader */
+extern int nm_elf_port;         /* OnionHEN's loader; 0 when running without it */
