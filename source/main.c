@@ -334,6 +334,21 @@ static onion_status start_under_etahen(plugin_app *app) {
     return ONION_OK;
 }
 
+/* No HEN at all: no plugin service, no Toolbox, and no existing hooks to chain onto -
+ * the renderer installs its own. A plain ELF loader on 9021 started us. */
+static onion_status start_standalone(plugin_app *app) {
+    app->hen = NM_HEN_NONE;
+    g_hub.hen = NM_HEN_NONE;
+    nm_elf_port = 0;
+    nc_loader_ports[0] = 9021;
+    nc_loader_ports[1] = 9020;
+    app->settings.nc.renderer = 1;
+    nc_platform_log("[%s] no HEN running; the plugin installs its own hooks\n", PLUGIN_ID);
+    nm_hen_log_processes();
+    send_notification(app, "Holendersky's galaxy menu " PLUGIN_VERSION " started without a HEN. It can take a minute until it is ready.");
+    return ONION_OK;
+}
+
 static onion_status start_plugin(plugin_app *app) {
     onion_status status = ONION_E_IO;
     int etahen_seen = 0, no_onion = 0;
@@ -344,7 +359,8 @@ static onion_status start_plugin(plugin_app *app) {
         const int no_service = access(ONION_PLUGIN_IPC_SOCKET_PATH, F_OK) != 0;
         etahen_seen = no_service && nm_hen_etahen_running() ? etahen_seen + 1 : 0;
         no_onion = no_service && !nm_hen_onion_running() ? no_onion + 1 : 0;
-        if (etahen_seen >= ETAHEN_SEEN || no_onion >= NO_ONION) return start_under_etahen(app);
+        if (etahen_seen >= ETAHEN_SEEN) return start_under_etahen(app);
+        if (no_onion >= NO_ONION) return nm_hen_etahen_running() ? start_under_etahen(app) : start_standalone(app);
         if (attempt < CONNECT_ATTEMPTS) usleep(CONNECT_RETRY_US);
     }
     if (status != ONION_OK) {

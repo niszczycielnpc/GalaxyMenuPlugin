@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.36 - not released yet
+
+### New
+- **Runs without a HEN (experimental, not yet tested on a console).** If neither OnionHEN nor etaHEN is running, the
+  plugin installs its own `Application.Update` and `GamePad.GetData` hooks in the system UI (using OnionHEN's detour
+  helper) instead of chaining onto a HEN's. Start it from a plain ELF loader on port 9021. The *System* tab then shows
+  "no HEN".
+
 ## 0.35 - 2026-12-24
 
 ### New

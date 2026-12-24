@@ -1,14 +1,17 @@
 /* Which homebrew enabler the menu runs under, and what differs between them.
  *
  * Both put the same kind of detour on Application.Update and GamePad.GetData in the system UI,
- * so the renderer chains onto either. The rest is different: etaHEN has no plugin service to
+ * so the renderer chains onto either,
+ * and installs its own when no HEN is there (NM_HEN_NONE). The rest is different: etaHEN has no plugin service to
  * sign in to and no settings pages for plugins, and it ends the system UI when something gets
  * in the way while it loads its Toolbox - so the menu has to wait until that is done. */
 #pragma once
 
-enum { NM_HEN_ONION = 0, NM_HEN_ETAHEN = 1 };
+enum { NM_HEN_ONION = 0, NM_HEN_ETAHEN = 1, NM_HEN_NONE = 2 /* no HEN: the plugin installs its own hooks */ };
 
-static inline const char *nm_hen_name(int hen) { return hen == NM_HEN_ETAHEN ? "etaHEN" : "OnionHEN"; }
+static inline const char *nm_hen_name(int hen) {
+    return hen == NM_HEN_ETAHEN ? "etaHEN" : hen == NM_HEN_NONE ? "no HEN" : "OnionHEN";
+}
 
 /* 1 while something with OnionHEN's name is running (its plugin service may still be starting). */
 int nm_hen_onion_running(void);

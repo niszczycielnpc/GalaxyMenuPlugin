@@ -35,6 +35,11 @@ extern "C" {
 
 #include "fx_state.h"
 #include "nm_hen.h"
+
+/* OnionHEN's own detour helper (relocation + trampoline). We use it to install our own
+ * Update/GamePad.GetData hooks when no HEN has placed one for us to chain onto. It is a C++
+ * header, so it stays outside the extern "C" block above. */
+#include <onion/detour.h>
 #include "nm_player.h"
 #include "nm_proto.h"
 #include "nm_view.h"
@@ -1660,6 +1665,49 @@ bool chain_input_hook(bool quiet) {
                    reinterpret_cast<uint64_t>(&get_data_hook), reinterpret_cast<uint64_t *>(&g_prev_get_data), &seen, quiet);
 }
 
+/* ---- no HEN: install our own detour instead of chaining onto one ----
+ *
+ * DetourFunction writes `jmp [rip+0]` + target at the 16-byte aligned method entry (one atomic
+ * cmpxchg16b), moving the overwritten prologue into a trampoline it returns. That trampoline is
+ * our "original", so update_hook/get_data_hook keep calling the real method. This is the same code
+ * OnionHEN uses to place the very hook we chain onto when a HEN is present.
+ */
+bool install_own_hook(const char *label, MonoMethod *method, void *mine, void **original) {
+  const uint64_t address = method ? mono_compile_method(method) : 0;
+  if (!address || (address & 15) != 0) { logf("hook: bad %s address %#lx", label, address); return false; }
+
+  constexpr uint64_t kPage = 0x4000;
+  if (kernel_mprotect(getpid(), address & ~(kPage - 1), kPage, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+    logf("hook: mprotect failed at %#lx", address);
+    return false;
+  }
+  const uint8_t *code = reinterpret_cast<const uint8_t *>(address);
+  if (code[0] == 0xff && code[1] == 0x25) {
+    logf("hook: %s at %#lx is already detoured; not installing our own over it", label, address);
+    return false;
+  }
+  void *trampoline = DetourFunction(address, mine);
+  if (!trampoline) { logf("hook: installing our own %s at %#lx failed", label, address); return false; }
+  *original = trampoline;
+  logf("hook: own %s=%#lx installed (original=%p)", label, address, trampoline);
+  return true;
+}
+
+bool own_update_hook() {
+  MonoImage *pui = open_image("Sce.PlayStation.PUI.dll");
+  MonoClass *application = pui ? mono_class_from_name(pui, "Sce.PlayStation.PUI", "Application") : nullptr;
+  return install_own_hook("Update", application ? mono_class_get_method_from_name(application, "Update", 0) : nullptr,
+                          reinterpret_cast<void *>(&update_hook), reinterpret_cast<void **>(&g_prev_update));
+}
+
+bool own_input_hook() {
+  MonoImage *core = open_image("Sce.PlayStation.Core.dll");
+  MonoClass *pad = core ? mono_class_from_name(core, "Sce.PlayStation.Core.Input", "GamePad") : nullptr;
+  if (!pad) { logf("hook: GamePad class not found"); return false; }
+  return install_own_hook("GamePad.GetData", mono_class_get_method_from_name(pad, "GetData", 1),
+                          reinterpret_cast<void *>(&get_data_hook), reinterpret_cast<void **>(&g_prev_get_data));
+}
+
 /* ---- sound: plays what the plugin decodes (nm_audio.h says why it happens here) ---- */
 
 int open_audio() {
@@ -1744,7 +1792,8 @@ int main() {
     if (have_ui) {
       g_rebuild = true; /* the first tick draws whatever fx.bin holds */
       g_armed = true;
-      hooked = chain_update_hook(open_image("Sce.PlayStation.PUI.dll"), quiet);
+      hooked = g_hen == NM_HEN_NONE ? own_update_hook()
+                                    : chain_update_hook(open_image("Sce.PlayStation.PUI.dll"), quiet);
       if (!hooked) g_armed = false;
     }
     if (hooked) logf("init: hooked on attempt %d", attempt);
@@ -1760,7 +1809,7 @@ int main() {
    * OnionHEN may place its own controller hook a little later than the frame hook. */
   if (ok) onion_ready_signal_pid(NM_READY_NAME, pid);
   for (int attempt = 1; ok && attempt <= 60 && !g_input_hooked; ++attempt) {
-    g_input_hooked = chain_input_hook(attempt != 1 && attempt != 60);
+    g_input_hooked = g_hen == NM_HEN_NONE ? own_input_hook() : chain_input_hook(attempt != 1 && attempt != 60);
     if (!g_input_hooked) sleep(1);
   }
   if (old_authid) set_proc_authid(pid, old_authid);

@@ -355,7 +355,7 @@ static const char *const k_home_names[NM_HOME_COUNT] = {"Toolbox page", "This me
 /* etaHEN has no pages for plugins, so there the combo can only open this menu. */
 static int home_mode(const nm_hub *h) {
     const int mode = h->settings->home_mode;
-    return h->hen == NM_HEN_ETAHEN && mode == NM_HOME_TOOLBOX ? NM_HOME_WINDOW : mode;
+    return h->hen != NM_HEN_ONION && mode == NM_HOME_TOOLBOX ? NM_HOME_WINDOW : mode;
 }
 
 static void key_settings(nm_hub *h, int key) {
@@ -381,7 +381,7 @@ static void key_settings(nm_hub *h, int key) {
     }
     case SET_HOME:
         s->home_mode = wrap(home_mode(h) + step, NM_HOME_COUNT);
-        if (h->hen == NM_HEN_ETAHEN && s->home_mode == NM_HOME_TOOLBOX) s->home_mode = wrap(s->home_mode + step, NM_HOME_COUNT);
+        if (h->hen != NM_HEN_ONION && s->home_mode == NM_HOME_TOOLBOX) s->home_mode = wrap(s->home_mode + step, NM_HOME_COUNT);
         break;
     case SET_FREEZE:
         s->nc.pause = !s->nc.pause;

@@ -110,7 +110,8 @@ nm_inject_result nm_inject_poll(int hen, char *detail, size_t detail_size) {
     }
 
     /* The renderer chains onto the HEN's frame hook, so that must exist first. */
-    const bool toolbox = hen == NM_HEN_ETAHEN
+    const bool toolbox = hen == NM_HEN_NONE ? 1 /* nothing to wait for: we hook it ourselves */
+                       : hen == NM_HEN_ETAHEN
                              ? now - g_seen_at >= ETAHEN_GRACE_SECONDS || nm_hen_etahen_age(shellui) >= ETAHEN_GRACE_SECONDS || nm_hen_etahen_toolbox_up(shellui)
                              : onion_ready_matches_pid(ONION_READY_TOOLBOX, shellui);
     if (!toolbox) {

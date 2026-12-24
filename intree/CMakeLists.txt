@@ -6,7 +6,7 @@ cmake_minimum_required(VERSION 3.20)
 project(galaxymenu C CXX ASM)
 
 set(ONION_PLUGIN_ID GLXY00001)
-set(ONION_PLUGIN_VERSION 0.35)
+set(ONION_PLUGIN_VERSION 0.36)
 set(ONION_PLUGIN_NAME "Holendersky's galaxy menu")
 
 get_filename_component(GALAXYMENU_DIR "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
@@ -22,7 +22,7 @@ onion_configure_executable(galaxymenu_renderer CXX_STANDARD 20 NO_CXX_PEDANTIC)
 target_compile_options(galaxymenu_renderer PRIVATE -fno-exceptions -fno-rtti)
 target_compile_definitions(galaxymenu_renderer PRIVATE NM_BUILD_TAG="${NM_BUILD_TAG}" NM_PLUGIN_ID="${ONION_PLUGIN_ID}")
 target_include_directories(galaxymenu_renderer PRIVATE "${GALAXYMENU_DIR}/include")
-target_link_libraries(galaxymenu_renderer PRIVATE onion_proc onion_ready onion_platform)
+target_link_libraries(galaxymenu_renderer PRIVATE onion_proc onion_ready onion_platform onion_detour)
 
 # ---- plugin: the ELF OnionHEN starts from /data/OnionHEN/plugins ------------
 configure_file("${GALAXYMENU_DIR}/include/plugin_config.h.in"
